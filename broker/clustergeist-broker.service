@@ -11,6 +11,8 @@ RuntimeDirectory=clustergeist-broker
 RuntimeDirectoryMode=0750
 UMask=0077
 ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 /usr/local/bin/clustergeist-broker
+# The daemon exits with 128 + SIGTERM on a systemd stop.
+SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5s
 KillMode=control-group

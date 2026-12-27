@@ -54,12 +54,14 @@
         (control "/run/clustergeist-broker/control.sock"))
     (run "test" "-S" socket)
     (run "test" "-S" control)
-    (run "runuser" "-u" client "--" "test" "-w" socket)
-    (expect-denied "runuser" "-u" outsider "--" "test" "-w" socket)
+    ;; Ubuntu's standalone test -w can miss supplementary group access.
+    (run "runuser" "-u" client "--" "sh" "-c" "test -w \"$1\"" "sh" socket)
+    (expect-denied "runuser" "-u" outsider "--" "sh" "-c" "test -w \"$1\"" "sh" socket)
     (dolist (user (list client outsider "clustergeist-broker"))
       (run "id" "-u" user)
-      (expect-denied "runuser" "-u" user "--" "test" "-x" "/etc/clustergeist-broker/credentials"))
-    (expect-denied "runuser" "-u" client "--" "test" "-w" control))
+      (expect-denied "runuser" "-u" user "--" "sh" "-c" "test -x \"$1\"" "sh"
+                     "/etc/clustergeist-broker/credentials"))
+    (expect-denied "runuser" "-u" client "--" "sh" "-c" "test -w \"$1\"" "sh" control))
   (let* ((ctl "/usr/local/bin/clustergeist-brokerctl")
          (name (format nil "probe-~A" (get-universal-time)))
          (directory (format nil "/etc/clustergeist-broker/credentials/~A/" name)))
