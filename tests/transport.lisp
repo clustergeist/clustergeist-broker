@@ -25,7 +25,7 @@
                             (format nil "/~%")))
         (reject #'check-request "GET" target nil empty))
       (dolist (name '("Authorization" "Proxy-Authorization" "COOKIE" "X-access-tokens"
-                      "X_SLURM_USER_TOKEN" "X-Slurm-User-Name" "X-Api-Key" "X-Auth-Token"
+                      "X_LAB_USER_TOKEN" "X-Lab-User-Name" "X-Api-Key" "X-Auth-Token"
                       "Host" ":authority" "Content-Length" "Transfer-Encoding" "Connection"
                       "Expect" "Range" "Accept-Encoding" "A B"))
         (reject #'check-request "GET" "/" (list (cons name "x")) empty))

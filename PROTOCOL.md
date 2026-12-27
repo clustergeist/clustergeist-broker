@@ -2,6 +2,8 @@
 
 Open a fresh Unix stream connection to the client socket for each request. Use a socket in a trusted directory. For concurrent calls, open separate connections. Send one frame and read one reply frame, then close. Use `clustergeist-brokerctl` for administration on the separate control socket.
 
+The installed client socket is `/run/clustergeist-broker/broker.sock`. Connect as the configured local UID. Use the profile name supplied by the operator. The operator installs the [profile definition](DEFINITIONS.md) at enrollment. The client chooses the API operation, not the origin, credentials or response policy.
+
 ## Frame
 
 | Offset | Size (bytes) | Value |
@@ -29,7 +31,9 @@ The HTTPS origin is fixed by the profile. The transport accepts:
 
 - An ASCII HTTP method token of at most 64 characters, excluding `CONNECT`, `TRACE` and `TRACK`. Use an empty body with `HEAD`.
 - A target of up to 8,192 printable ASCII characters beginning with a single slash. Encode spaces, `#` and backslashes.
-- Up to 128 ASCII headers totaling at most 64 KiB. The entire JSON metadata object must also fit in 64 KiB. Omit authentication, cookies, `Host`, framing headers and `Range`. If sending `Accept-Encoding`, use `identity`.
+- Up to 128 ASCII headers totaling at most 64 KiB. The entire JSON metadata object must also fit in 64 KiB. Omit `Host`, framing headers, proxy credentials and `Range`. If sending `Accept-Encoding`, use `identity`.
+
+Omit every header injected by the profile, including account-only headers. Reserved names also include `Authorization`, `Cookie`, `Cookie2`, `X-Auth-Token`, `X-Api-Key`, `X-Access-Tokens`, `X-*-User-Name` and `X-*-User-Token`. For collision checks, names are case-insensitive and underscores count as hyphens.
 
 ## Reply
 
@@ -39,7 +43,11 @@ An upstream HTTP response, including a denial, has an integer status, an ordered
 {"status":403,"headers":[["Content-Type","application/json"]],"filtered":false}
 ```
 
-Read the response body using B. Treat a filtered response as incomplete. Do not use a partial document to replace the original. A false filtering signal does not establish that arbitrary upstream content is free of sensitive data.
+Read the response body using B. Expect `filtered: true` if the broker withheld headers or dropped JSON fields. Dropping a field entails re-encoding the body and removing `Digest`, `Content-Digest`, `Repr-Digest` and `Content-MD5`. Treat a filtered response as incomplete. Do not use a partial document to replace the original.
+
+A false flag makes no guarantee that the data is safe. Without explicit drop rules, no JSON fields are removed by name. Even without a filter, the broker checks for direct echoes of the stored credential, acquired token and secret-bearing header values. Nonempty bodies declared or detected as JSON must parse strictly with unique object keys. With `requireJson: true`, this applies to every nonempty body. Otherwise clearly non-JSON bodies receive raw echo checks. Empty bodies pass the body check.
+
+## Failures
 
 A broker failure has an `error` string matching `[a-z0-9_-]{1,80}` instead of an HTTP status, for example:
 
@@ -52,7 +60,8 @@ Treat unknown error codes as failures. A transport failure, timeout or missing r
 - `locked`: no current session, expired, or invalidated during the call. A write may already have reached the server.
 - `busy`: the broker has no free worker or the origin is at capacity. Queue saturation may instead close the connection.
 - `auth_failed`, `unavailable`: authentication rejected or temporarily unavailable. An API response with status 401 or 403 is a distinct HTTP result.
-- `unsafe_response`, `filter_failed`: credential-bearing result, direct echo, or data that could not be safely inspected.
+- `unsafe_response`: direct credential echo or a response from the login path or a configured denied path. Path denial applies at every HTTP status, after upstream submission.
+- `filter_failed`: failed inspection, including malformed JSON, duplicate keys or a failed shape check.
 - `invalid-request`, `invalid-origin`, `invalid-headers`, `conflicting-header`: check request fields and profile settings.
 - `transport-error`, `upstream-timeout`: upstream connection or transfer failed. The HTTPS transport allows 5 seconds to connect and 30 seconds total per exchange.
 - `invalid-response`, `unsupported-response`, `response-too-large`: response could not be returned. Partial responses (206), non-identity content encodings and trailers are unsupported.

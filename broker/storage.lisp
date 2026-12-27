@@ -3,7 +3,9 @@
 ;; Only brokerctl opens the registry. A profile directory is the publication
 ;; unit: either both files are visible under NAME, or neither is.
 (defparameter *credential-root* "/etc/clustergeist-broker/credentials")
-(defconstant +record-limit+ 32768)
+(defconstant +record-limit+ +wire-metadata-limit+)
+(defconstant +encrypted-limit+ (* 2 +record-limit+))
+(defconstant +authorization-limit+ 96)
 
 (defun profile-directory (name)
   (format nil "~A/~A" *credential-root* (check-name name)))
@@ -24,7 +26,8 @@
     (unless (and (= #o600 (logand #o7777 (sb-posix:stat-mode stat)))
                  (= (sb-posix:geteuid) (sb-posix:stat-uid stat))
                  (= 1 (sb-posix:stat-nlink stat))
-                 (<= 1 (sb-posix:stat-size stat) (* 2 +record-limit+)))
+                 (<= 1 (sb-posix:stat-size stat)
+                     (if (equal extension "age") +encrypted-limit+ +record-limit+)))
       (fail "unsafe-record"))
     path))
 
@@ -96,11 +99,11 @@
                         :reject-duplicates t))
       (fill buffer 0))))
 
-(defun ca-sha256 (path)
-  (trusted-broker-path path)
+(defun sha256-input (input)
   ;; Hash stdin to get a fixed output independent of the file name.
   (let ((process (sb-ext:run-program "/usr/bin/sha256sum" nil :environment nil
-                                    :input path :output :stream :error nil :wait nil)))
+                                     :input input :output :stream :error nil :wait nil
+                                     :external-format :utf-8)))
     (unwind-protect
          (sb-ext:with-timeout 5
            (let ((line (read-line (sb-ext:process-output process) nil nil)))
@@ -115,17 +118,17 @@
         (sb-ext:process-wait process))
       (sb-ext:process-close process))))
 
-(defun check-service (service)
-  (unless (member service '("luna" "trixd" "slurm" "bearer") :test #'equal)
-    (fail "unknown-service"))
-  service)
+(defun ca-sha256 (path)
+  (trusted-broker-path path)
+  (sha256-input path))
 
-(defun profile-metadata (name service origin account ca)
+(defun profile-metadata (name definition origin account ca)
   (check-origin origin)
   (unless (and (stringp account) (<= 1 (length (utf8 account)) 255)
                (every (lambda (ch) (char<= #\Space ch #\~)) account))
     (fail "invalid-account"))
-  (let ((data (obj "name" (check-name name) "service" (check-service service)
+  (let ((data (obj "name" (check-name name) "definition" (definition-text definition)
+                   "definition-sha256" (definition-digest definition)
                    "origin" origin "account" account)))
     (when ca
       (setf (gethash "ca" data) ca (gethash "ca-sha256" data) (ca-sha256 ca)))
@@ -142,13 +145,16 @@
   (check-private-directory *credential-root*)
   (check-private-directory (profile-directory name))
   (with-open-file (input (checked-profile-file name "json") :element-type '(unsigned-byte 8))
-    (let ((data (read-record input)))
-      (check-service (getv data "service"))
-      (unless (equal name (getv data "name")) (fail "binding-changed"))
-      (when verify
-        (check-fields data (profile-metadata name (getv data "service") (getv data "origin")
-                                             (getv data "account") (getv data "ca"))))
-      data)))
+    (let* ((data (read-record input))
+           (definition (parse-definition (getv data "definition"))))
+      (if verify
+          (check-fields data (profile-metadata name definition (getv data "origin")
+                                               (getv data "account") (getv data "ca")))
+          (unless (and (equal name (getv data "name"))
+                       (equal (definition-text definition) (getv data "definition"))
+                       (equal (definition-digest definition) (getv data "definition-sha256")))
+            (fail "binding-changed")))
+      (values data definition))))
 
 (defun bind-secret (metadata secret)
   (unless (and (stringp secret) (<= 1 (length (utf8 secret)) 4094)
@@ -199,7 +205,19 @@
                (sb-posix:tcsetattr fd sb-posix:tcsaflush original))
           (sb-sys:enable-interrupt sb-posix:sigttou :default))))))
 
+(defun unlock-message (record seconds authorization)
+  (obj "command" "unlock" "record" record "seconds" seconds "authorization" authorization))
+
+(defun check-enrollment-size (record)
+  ;; Reserve space for the longest daemon authorization and duration. Count
+  ;; escaped strings exactly as write-frame does, not by character count.
+  (let* ((message (unlock-message record 9223372036854775807
+                                  (make-string +authorization-limit+ :initial-element #\0)))
+         (bytes (utf8 (encode-json message))))
+    (unwind-protect (check-frame-lengths (length bytes) 0)
+      (fill bytes 0))))
 (defun encrypt-profile (tty record path)
+  (check-enrollment-size record)
   (let ((bytes (utf8 (encode-json record))))
     (unwind-protect
          (progn
@@ -215,7 +233,9 @@
         (let ((path (profile-file name "age" stage)))
           (funcall encrypt path)
           (sb-posix:chmod path #o600)
-          (with-open-file (file path) (sb-posix:fsync (sb-sys:fd-stream-fd file))))
+          (with-open-file (file path :element-type '(unsigned-byte 8))
+            (unless (<= 1 (file-length file) +encrypted-limit+) (fail "invalid-record"))
+            (sb-posix:fsync (sb-sys:fd-stream-fd file))))
         (with-open-file (file (profile-file name "json" stage) :direction :output
                               :if-exists :error :element-type '(unsigned-byte 8))
           (write-sequence (utf8 (encode-json metadata)) file)

@@ -7,13 +7,29 @@
 (defun fixture-credential (name)
   (format nil "synthetic-~A-~A" name (sb-posix:getpid)))
 
-(defun fixture-unlock (control fixture name &key (seconds 60))
-  (let* ((ca (fixture:certificate fixture))
-         (record (obj "name" name "service" "bearer" "account" "test"
-                      "origin" (fixture:origin fixture) "ca" ca "ca-sha256" (ca-sha256 ca)
-                      "secret" (fixture-credential name)))
-         (ticket (getv (call-socket control (obj "command" "prepare" "name" name) nil) "ticket")))
-    (call-socket control (obj "command" "unlock" "record" record "ticket" ticket
+(defun fixture-definition (filtered)
+  (let ((data (obj "version" 1 "label" "fixture"
+                   "credential" (obj "kind" "static" "expiry" "none")
+                   "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
+                                    (obj "header" "X-Actor" "value" "{account}")))))
+    (when filtered
+      (setf (gethash "response" data)
+            (obj "denyPaths" (vector (obj "equals" "/denied"))
+                 "filter" (obj "requireJson" :false
+                               "drop" (vector (obj "names" #("token")))))))
+    (parse-definition (encode-json data))))
+
+(defun fixture-prepare (control name)
+  (let ((reply (call-socket control (obj "command" "prepare" "name" name) nil)))
+    (assert (stringp (getv reply "authorization")))
+    (getv reply "authorization")))
+
+(defun fixture-unlock (control fixture name &key (seconds 60) filtered
+                                             (authorization (fixture-prepare control name)))
+  (let ((metadata (profile-metadata name (fixture-definition filtered)
+                                    (fixture:origin fixture) "test" (fixture:certificate fixture))))
+    (call-socket control (obj "command" "unlock" "authorization" authorization
+                              "record" (bind-secret metadata (fixture-credential name))
                               "seconds" seconds) nil)))
 
 (defmacro expect-rejection (&body body)
@@ -21,7 +37,8 @@
      (broker-error (condition) (broker-error-code condition))))
 
 (defun fixture-authorization (profile)
-  (list (cons "Authorization" (concatenate 'string "Bearer " (fixture-credential profile)))))
+  (list (cons "X-Grant" (concatenate 'string "Key " (fixture-credential profile)))
+        (cons "X-Actor" "test")))
 
 (defun verify-forwarding (fixture socket)
   (let* ((target "/new%2Fresource/%2e/sub?a=1&b=%2B&a=one+two&empty=")
@@ -52,7 +69,7 @@
 (defun verify-boundaries (fixture socket)
   (let ((before (fixture:history fixture)))
     (expect-rejection (request socket "test" "GET" "https://example.invalid/"))
-    (dolist (header '("Host" "Authorization" "Content-Length" "Cookie"))
+    (dolist (header '("Host" "Authorization" "Content-Length" "Cookie" "x_grant" "X-Actor"))
       (expect-rejection (request socket "test" "GET" "/" :headers (list (cons header "other")))))
     (expect-rejection (https (fixture:origin fixture) nil "GET" "/" nil (utf8 "") nil))
     (assert (eq before (fixture:history fixture))))
@@ -77,12 +94,30 @@
     (assert filtered)
     (assert (= 200 status))
     (assert (equal "ok" (text body)))
-    (assert (not (assoc "Authorization" headers :test #'string-equal)))
-    (assert (not (assoc "Set-Cookie" headers :test #'string-equal))))
+      (dolist (name '("Authorization" "Set-Cookie" "X-Grant" "X-Actor"))
+        (assert (not (assoc name headers :test #'string-equal)))))
   (dolist (target '("/echo-error" "/echo-header"))
     (let ((code (expect-rejection (request socket "test" "GET" target))))
       (assert (equal code "unsafe_response")))))
 
+(defun verify-definition-policy (socket)
+  (multiple-value-bind (status headers body filtered) (request socket "test" "GET" "/document")
+    (assert (= 200 status))
+    (assert (not filtered))
+    (assert (assoc "Digest" headers :test #'string-equal))
+    (assert (equal (text body) "{\"token\": \"extra\", \"owner\": \"test\"}")))
+  (multiple-value-bind (status headers body filtered) (request socket "second" "GET" "/document")
+    (assert (= 200 status))
+    (assert filtered)
+    (assert (not (assoc "Digest" headers :test #'string-equal)))
+    (let ((document (decode-json (text body))))
+      (assert (= 1 (hash-table-count document)))
+      (assert (equal "test" (getv document "owner")))))
+  (assert (equal "unsafe_response" (expect-rejection (request socket "second" "GET" "/denied"))))
+  (assert (equal "filter_failed" (expect-rejection (request socket "test" "GET" "/broken"))))
+  (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
+    (assert (equal "filter_failed"
+                   (expect-rejection (request socket "test" "POST" "/" :body (utf8 body)))))))
 (defun verify-concurrency (fixture other socket control)
   ;; Hold six writes upstream, filling that origin's capacity without relying on sleeps.
   (let ((pending nil))
@@ -100,7 +135,7 @@
              (assert (= 200 (request socket "second" "GET" "/fast")))
              (let ((wire (first (fixture:history other))))
                (assert (equal (first (fixture-authorization "second"))
-                              (assoc "Authorization" (fixture:wire-headers wire) :test #'string-equal))))
+                               (assoc "X-Grant" (fixture:wire-headers wire) :test #'string-equal))))
              (call-socket control (obj "command" "lock" "name" "test") nil)
              (assert (equal "locked" (expect-rejection (request socket "test" "GET" "/fast"))))
              (assert (= 200 (request socket "second" "GET" "/fast")))))
@@ -124,14 +159,16 @@
 (defun exercise-daemon (directory fixture other)
   (let ((socket (concatenate 'string directory "/broker.sock"))
         (control (concatenate 'string directory "/control.sock"))
+        (stale nil)
         (uid (sb-posix:getuid)))
     (call-with-server
      directory uid uid
      (lambda ()
+       (setf stale (fixture-prepare control "restart"))
        (expect-rejection (call-socket socket (obj "command" "status") nil))
        (expect-rejection (request socket "test" "GET" "/"))
        (fixture-unlock control fixture "test")
-       (fixture-unlock control other "second" :seconds :null)
+       (fixture-unlock control other "second" :seconds :null :filtered t)
        (let* ((status (call-socket control (obj "command" "status") nil))
               (profiles (getv status "profiles")))
          (assert (= 2 (length profiles)))
@@ -141,6 +178,7 @@
            (assert (not (search (fixture-credential name) (encode-json status))))))
        (verify-forwarding fixture socket)
        (verify-boundaries fixture socket)
+       (verify-definition-policy socket)
        (verify-concurrency fixture other socket control)
        (when (equal "1" (uiop:getenv "BROKER_BENCHMARK"))
          (benchmark-fixture "direct" (lambda () (https (fixture:origin other)
@@ -150,10 +188,17 @@
        (fixture-unlock control fixture "test")
        (call-socket control (obj "command" "lock") nil)
        (dolist (name '("test" "second")) (expect-rejection (request socket name "GET" "/")))
-       (fixture-unlock control other "second" :seconds :null)
+       (fixture-unlock control other "second" :seconds :null :filtered t)
        (assert (= 200 (request socket "second" "GET" "/")))))
     (call-with-server directory uid uid
-                      (lambda () (expect-rejection (request socket "second" "GET" "/"))))
+                      (lambda ()
+                        ;; First prepare in both daemon instances uses the same sequence number.
+                        (let ((fresh (fixture-prepare control "restart")))
+                          (expect-rejection (request socket "second" "GET" "/"))
+                          (expect-rejection (fixture-unlock control fixture "restart" :authorization stale))
+                          (fixture-unlock control fixture "restart" :authorization fresh)
+                          (expect-rejection (fixture-unlock control fixture "restart" :authorization fresh))
+                          (assert (= 200 (request socket "restart" "GET" "/"))))))
     (call-with-server directory (1+ uid) (1+ uid)
                       (lambda ()
                         (expect-rejection (call-socket control (obj "command" "status") nil))

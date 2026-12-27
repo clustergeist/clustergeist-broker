@@ -1,8 +1,15 @@
 #+title: Clustergeist broker deployment
 
+* Verify a profile
+
+1. Get the adapter, [[file:DEFINITIONS.md][definition]] and test cases for your API version from the client library's author. Review every reachable token issuance and credential export path. Denying a response does not prevent an upstream operation. Restrict the account at the server.
+2. Follow the [[file:README.org][operator guide]] to enroll a test account. Check the label, credential kind and locked state with ~sudo clustergeist-brokerctl status~. From the configured login, try a read through the adapter and expect ~locked~.
+3. Unlock briefly. Verify the upstream identity, an allowed read and an HTTP denial. Use synthetic data to check that private fields are removed and the client treats filtered results as partial. Include error responses and paths with different response formats. The same filter applies across the profile.
+4. Test token expiry and revocation. For password login, verify renewal after expiry or a 401 without replaying the operation. Lock the profile and confirm the next read fails with ~locked~.
+
 * Upgrade and rollback
 
-Keep a trusted copy of the previous release, its matching clients and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
+Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
 
 Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
 
@@ -15,14 +22,9 @@ sudo clustergeist-brokerctl status
 
 Expect every profile to be locked. Check the installed binaries, unit and package receipt if the installer reports modifications. Switch the client and broker together. Test one profile using a read-only operation before unlocking others. To roll back, lock everything, repeat with the previous trusted build and select the matching client. Restore compatible profile directories while the service is stopped if needed. Keep the current installation receipt with its corresponding binaries and unit.
 
-* Migrate from a Luna instance
+* Replace a definition
 
-1. Inventory each ~luna-broker@LOGIN~ instance, account, origin, CA and client. Back up the old configuration and client settings. Resolve duplicate names. The unified service grants one login access to all unlocked profiles. Separate installations with different trust boundaries instead of merging their grants.
-2. Lock each old instance using its matching console. Stop and disable it, for example ~sudo systemctl disable --now luna-broker@alice.service~. Check that no old socket accepts requests.
-3. Install the new service using the [[file:README.org][operator guide]]. Enroll afresh and switch matching clients to protocol v1 at ~/run/clustergeist-broker/broker.sock~. Verify a locked request, then a successful read, denial and filtered result. Verify that unsupported versions fail without fallback. Lock again before changing client versions.
-4. For rollback, lock and stop the new service. Restore the old configuration and matching client and start the original unit locked. Check access before unlocking. Never run both credential paths unlocked during migration.
-
-For trixd, test the broker callback separately from OpenBao Agent delivery. Verify login, identity, renewal, denial and revocation with the deployed server before retiring an existing path. For Slurm, test a short-lived site-issued token against the intended user and endpoint. Confirm that the token expires even during an indefinite unlock.
+Compare the new definition with the enrolled policy, including exceptions to drop rules. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
 
 * Removal
 

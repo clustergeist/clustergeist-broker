@@ -67,7 +67,7 @@
 
 (defun answer (fixture wire)
   (let ((target (wire-target wire))
-        (auth (cdr (assoc "Authorization" (wire-headers wire) :test #'string-equal))))
+        (auth (cdr (assoc "X-Grant" (wire-headers wire) :test #'string-equal))))
     (cond ((string= target "/hold")
            (sb-thread:signal-semaphore (arrived fixture))
            (assert (sb-thread:wait-on-semaphore (release fixture) :timeout 10))
@@ -80,7 +80,13 @@
           ((string= target "/echo-header")
            (values "200 OK" (bytes "ok") (list (format nil "X-Echo: ~A" auth))))
           ((string= target "/cookies")
-           (values "200 OK" (bytes "ok") '("Set-Cookie: sid=fixture" "Authorization: Bearer fixture")))
+           (values "200 OK" (bytes "ok") '("Set-Cookie: sid=fixture" "Authorization: dummy"
+                                              "X-Grant: unused" "X-Actor: unused")))
+          ((string= target "/document")
+           (values "200 OK" (bytes "{\"token\": \"extra\", \"owner\": \"test\"}")
+                   '("Content-Type: application/json" "Digest: fixture")))
+          ((string= target "/broken")
+           (values "200 OK" (bytes "invalid") '("Content-Type: application/json")))
           (t (values "200 OK" (wire-body wire))))))
 
 (defun write-response (ssl status body headers)

@@ -2,7 +2,7 @@
 
 (defparameter *brokerctl-usage*
   "Usage: clustergeist-brokerctl COMMAND
-  add SERVICE NAME                 Enroll a luna, trixd, slurm or bearer profile
+  add NAME --definition FILE       Enroll a profile with a trusted definition
   unlock NAME --duration TIME      Use a positive duration, e.g. 90s, 30m, 2h, 30d
   unlock NAME --indefinite         Unlock until locked or restarted
   status                           List profiles and remaining time
@@ -58,43 +58,69 @@
         (sb-sys:without-interrupts (sb-posix:tcsetattr fd sb-posix:tcsaflush original))
         (terpri tty)))))
 
-(defun show-target (tty metadata)
-  (format tty "~A (~A), account ~A at ~A, CA: ~A~%"
-          (getv metadata "name") (getv metadata "service") (getv metadata "account")
-          (getv metadata "origin") (or (getv metadata "ca") "system"))
-  (finish-output tty))
+(defun read-definition-file (path)
+  (trusted-broker-path path)
+  (let ((stat (sb-posix:lstat path)))
+    (unless (and (zerop (sb-posix:stat-uid stat))
+                 (zerop (logand #o022 (sb-posix:stat-mode stat)))
+                 (<= 1 (sb-posix:stat-size stat) +definition-limit+))
+      (fail "unsafe-definition")))
+  (with-open-file (input path :element-type '(unsigned-byte 8))
+    (let* ((bytes (make-array (1+ +definition-limit+) :element-type '(unsigned-byte 8)))
+           (size (read-sequence bytes input)))
+      (unless (<= 1 size +definition-limit+) (fail "invalid-definition"))
+      (parse-definition (sb-ext:octets-to-string bytes :end size :external-format :utf-8)))))
 
-(defun enroll-profile (service name)
-  (check-service service)
+(defun show-target (tty metadata)
+  (let* ((definition (parse-definition (getv metadata "definition")))
+         (credential (definition-credential definition)))
+    (format tty "~A (~A), account ~A at ~A, CA: ~A~%Credential: ~A~@[ at ~A~]~%"
+            (getv metadata "name") (definition-label definition) (getv metadata "account")
+            (getv metadata "origin") (or (getv metadata "ca") "system")
+            (definition-kind definition) (getv credential "path"))
+    (loop for rule across (definition-inject definition) for parts in (definition-templates definition)
+          do (format tty "Inject ~A (~A)~%" (getv rule "header")
+                     (if (member :secret parts) "secret" "account only")))
+    (let ((filter (definition-filter definition)))
+      (format tty "Denied paths: ~A~@[ plus login ~A~]~%Filter: ~A~%"
+              (encode-json (definition-deny-paths definition)) (getv credential "path")
+              (if filter (format nil "~D shape, ~D drop rules; require JSON: ~A"
+                                 (length (getv filter "shapes")) (length (getv filter "drop"))
+                                 (encode-json (getv filter "requireJson"))) "none")))
+    (finish-output tty)))
+
+(defun enroll-profile (name definition-path)
   (check-name name)
-  (when (member name (profile-names) :test #'equal) (fail "duplicate-profile"))
-  (control-call (obj "command" "status"))
-  (with-open-stream (tty (open-operator-tty))
-    (let* ((origin (prompt-line tty "HTTPS origin: "))
-           (account (prompt-line tty "Account: "))
-           (ca (prompt-line tty "CA file (empty for system trust): "))
-           (metadata (profile-metadata name service origin account (unless (equal ca "") ca))))
-      (show-target tty metadata)
-      (let ((secret (prompt-line tty (if (member service '("luna" "trixd") :test #'equal)
-                                         "Password: " "Token: ") :secret t)))
-        (unwind-protect
-             (publish-profile metadata
-                              (lambda (path)
-                                (encrypt-profile tty (bind-secret metadata secret) path)))
-          (fill secret #\Null)))))
-  (sb-posix:syslog (logior sb-posix:log-authpriv sb-posix:log-notice)
-                   "clustergeist-brokerctl enrolled profile=~A service=~A" name service)
-  (format t "Added ~A (locked).~%" name))
+  (let ((definition (read-definition-file definition-path)))
+    (when (member name (profile-names) :test #'equal) (fail "duplicate-profile"))
+    (control-call (obj "command" "status"))
+    (with-open-stream (tty (open-operator-tty))
+      (let* ((origin (prompt-line tty "HTTPS origin: "))
+             (account (prompt-line tty "Account: "))
+             (ca (prompt-line tty "CA file (empty for system trust): "))
+             (metadata (profile-metadata name definition origin account (unless (equal ca "") ca))))
+        (show-target tty metadata)
+        (let ((secret (prompt-line tty (if (equal (definition-kind definition) "password-login")
+                                           "Password: " "Token: ") :secret t)))
+            (unwind-protect
+                 (let ((record (bind-secret metadata secret)))
+                   (when (equal (definition-kind definition) "static") (authenticate record definition))
+                   (publish-profile metadata (lambda (path) (encrypt-profile tty record path))))
+            (fill secret #\Null)))))
+    (sb-posix:syslog (logior sb-posix:log-authpriv sb-posix:log-notice)
+                     "clustergeist-brokerctl enrolled profile=~A" name)
+    (format t "Added ~A (locked).~%" name)))
 
 (defun unlock-profile (name seconds)
-  ;; Acquire a daemon ticket before prompting. Any later lock, remove, prepare
-  ;; or restart invalidates it, even if age has not returned yet.
-  (multiple-value-bind (metadata path ticket)
+  ;; Prepare under the registry lock before prompting, so remove and prepare
+  ;; cannot race. No registry lock is held across the terminal prompt.
+  (multiple-value-bind (metadata path authorization)
       (with-registry-update
        (lambda ()
          (values (stored-metadata name :verify t) (checked-profile-file name "age")
-                 (getv (control-call (obj "command" "prepare" "name" name)) "ticket"))))
-    (unless (stringp ticket) (fail "prepare-failed"))
+                 (getv (control-call (obj "command" "prepare" "name" name)) "authorization"))))
+    (unless (and (stringp authorization) (<= 1 (length (utf8 authorization)) +authorization-limit+))
+      (fail "prepare-failed"))
     (with-open-stream (tty (open-operator-tty))
       (show-target tty metadata)
       (let* ((record (run-age tty (list "-d" path))) (secret (getv record "secret")))
@@ -102,22 +128,20 @@
              (progn
                (check-fields metadata (stored-metadata name :verify t))
                (check-fields record (bind-secret metadata secret))
-               (control-call (obj "command" "unlock" "record" record
-                                  "seconds" seconds "ticket" ticket)))
+               (control-call (unlock-message record seconds authorization)))
           (when (stringp secret) (fill secret #\Null))))))
   (format t "Unlocked ~A.~%" name))
 
 (defun show-status (profiles)
   (unless (and (vectorp profiles) (not (stringp profiles))) (fail "invalid-status"))
   (let ((names (profile-names)))
-    (format t "~20A ~10A ~10A ~A~%" "PROFILE" "SERVICE" "STATE" "REMAINING")
+    (format t "~20A ~20A ~16A ~10A ~A~%" "PROFILE" "DEFINITION" "CREDENTIAL" "STATE" "REMAINING")
     (dolist (name names)
-      (let* ((data (stored-metadata name)) (service (getv data "service"))
+      (let* ((definition (nth-value 1 (stored-metadata name)))
              (active (find name profiles :key (lambda (p) (getv p "name")) :test #'equal))
              (time (getv active "seconds")))
-        (when (and active (not (equal service (getv active "service"))))
-          (fail "registry-mismatch"))
-        (format t "~20A ~10A ~10A ~A~%" name service (if active "unlocked" "locked")
+        (format t "~20A ~20A ~16A ~10A ~A~%" name (definition-label definition)
+                (definition-kind definition) (if active "unlocked" "locked")
                 (cond ((null active) "-") ((eq time :null) "indefinite")
                       ((typep time '(integer 0 *)) (format nil "~Ds" time))
                       (t (fail "invalid-status"))))))
@@ -127,8 +151,8 @@
 (defun run-console (args)
   (let ((command (first args)) (name (second args)))
     (cond ((equal args '("--help")) (write-line *brokerctl-usage*))
-          ((and (equal command "add") (= 3 (length args)))
-           (enroll-profile (second args) (third args)))
+          ((and (equal command "add") (= 4 (length args)) (equal (third args) "--definition"))
+           (enroll-profile name (fourth args)))
           ((equal command "unlock")
            (unlock-profile (check-name name) (parse-lifetime (cddr args))))
           ((equal args '("status")) (show-status (getv (control-call (obj "command" "status")) "profiles")))

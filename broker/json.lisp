@@ -118,8 +118,8 @@ With REJECT-DUPLICATES, reject repeated object keys after decoding escapes."
              (t (write-char c out))))))
   (write-char #\" out))
 
-(defun encode-json (value &key pretty)
-  "Serialize Luna JSON values, optionally indenting nested containers."
+(defun encode-json (value &key pretty canonical)
+  "Serialize JSON, optionally indenting containers or sorting object keys."
   (with-output-to-string (out)
     (labels ((indent (depth)
                (when pretty
@@ -132,14 +132,18 @@ With REJECT-DUPLICATES, reject repeated object keys after decoding escapes."
                           (unless first (write-char #\, out))
                           (setf first nil)
                           (indent (1+ depth))))
-                   (if objectp
-                       (maphash (lambda (key val)
-                                  (unless (stringp key) (fail "Expected string JSON key"))
-                                  (separator)
-                                  (json-write-string key out)
-                                  (write-string (if pretty ": " ":") out)
-                                  (emit val (1+ depth))) x)
-                       (loop for val across x do (separator) (emit val (1+ depth)))))
+                   (flet ((field (key val)
+                            (unless (stringp key) (fail "Expected string JSON key"))
+                            (separator)
+                            (json-write-string key out)
+                            (write-string (if pretty ": " ":") out)
+                            (emit val (1+ depth))))
+                     (cond ((not objectp)
+                            (loop for val across x do (separator) (emit val (1+ depth))))
+                           (canonical
+                            (dolist (key (sort (loop for k being the hash-keys of x collect k) #'string<))
+                              (field key (gethash key x))))
+                           (t (maphash #'field x)))))
                  (unless first (indent depth)))
                (write-char (if objectp #\} #\]) out))
              (emit (x depth)

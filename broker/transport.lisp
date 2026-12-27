@@ -62,10 +62,18 @@
     "Upgrade" "HTTP2-Settings" "Expect"))
 
 (defparameter *authentication-fields*
-  '("Authorization" "Cookie" "Cookie2" "X-Auth-Token" "X-Api-Key" "X-Access-Tokens"
-    "X-Slurm-User-Name" "X-Slurm-User-Token"))
+  '("Authorization" "Cookie" "Cookie2" "X-Auth-Token" "X-Api-Key" "X-Access-Tokens"))
 
-(defun check-http-fields (headers auth-p)
+(defun header-key (name)
+  (string-downcase (substitute #\- #\_ name)))
+
+(defun reserved-auth-field-p (name)
+  (or (member name *authentication-fields* :test #'string-equal)
+      (and (uiop:string-prefix-p "x-" name)
+           (or (uiop:string-suffix-p name "-user-token")
+               (uiop:string-suffix-p name "-user-name")))))
+
+(defun check-http-fields (headers auth-p &optional injected)
   (loop with bytes = 0 for field in headers for index from 1 do
     (unless (and (<= index 128) (typep field '(cons string string))
                  (http-token-p (car field)) (http-value-p (cdr field))
@@ -73,15 +81,16 @@
                      +http-header-limit+))
       (fail "invalid-headers"))
     ;; Some frameworks canonicalize underscores to hyphens before lookup.
-    (let ((name (substitute #\- #\_ (car field))))
+    (let ((name (header-key (car field))))
       (when (or (member name *framing-fields* :test #'string-equal)
-                (and (not auth-p) (member name *authentication-fields* :test #'string-equal))
+                (and (not auth-p) (or (reserved-auth-field-p name)
+                                      (member name injected :test #'equal)))
                 (string-equal name "Range")
                 (and (string-equal name "Accept-Encoding")
                      (not (string-equal (cdr field) "identity"))))
         (fail "conflicting-header")))))
 
-(defun check-request (method target headers body)
+(defun check-request (method target headers body &optional injected)
   (unless (and (http-token-p method) (<= (length method) 64)
                (not (member method '("CONNECT" "TRACE" "TRACK") :test #'string-equal))
                (stringp target) (<= 1 (length target) 8192)
@@ -93,7 +102,7 @@
                (<= (length body) +http-body-limit+)
                (or (zerop (length body)) (not (string-equal method "HEAD"))))
     (fail "invalid-request"))
-  (check-http-fields headers nil)
+  (check-http-fields headers nil injected)
   t)
 
 (defun curl-config (method target fields)

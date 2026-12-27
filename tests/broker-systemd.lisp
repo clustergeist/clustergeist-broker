@@ -2,9 +2,11 @@
 ;;; In a disposable systemd VM with a trusted build and two local test logins:
 ;;;   sudo ./install-broker.sh --user alice
 ;;;   sudo sbcl --script tests/broker-systemd.lisp --live alice bob
-;;; On a separate trusted terminal, add a synthetic profile and unlock it
-;;; indefinitely against a loopback fixture. Reboot. Repeat the --live checks
-;;; and verify locked status with sudo clustergeist-brokerctl status. Repeat
+;;; On a separate trusted terminal, install a root-owned synthetic definition and run:
+;;;   sudo clustergeist-brokerctl add demo --definition /etc/clustergeist-broker/demo.json
+;;;   sudo clustergeist-brokerctl unlock demo --indefinite
+;;; Verify the label, credential kind and unlocked state with sudo clustergeist-brokerctl status.
+;;; Reboot, repeat the --live checks and verify locked status. Repeat
 ;;; after installing a newer build, then the original build, for the same UID.
 ;;;   sudo sh ./uninstall-broker.sh --system
 ;;; Confirm the unit and runtime sockets are gone and credentials retained.
@@ -30,6 +32,8 @@
              (loop for (source relative mode) in files
                    do (run "cmp" source (path relative))
                       (assert (equal mode (run "stat" "-c" "%a" (path relative)))))
+             (expect-denied (path "/usr/local/bin/clustergeist-brokerctl")
+                            "add" "demo" "--definition" (path "/etc/demo.json"))
              (run "sh" "uninstall-broker.sh" "--destdir" root)
              (dolist (file files) (assert (not (probe-file (path (second file))))))
              (run "ln" "-s" (path "/etc") (path "/usr/local/bin/clustergeist-broker"))
@@ -56,7 +60,14 @@
       (run "id" "-u" user)
       (expect-denied "runuser" "-u" user "--" "test" "-x" "/etc/clustergeist-broker/credentials"))
     (expect-denied "runuser" "-u" client "--" "test" "-w" control))
-  (run "/usr/local/bin/clustergeist-brokerctl" "status"))
+  (let* ((ctl "/usr/local/bin/clustergeist-brokerctl")
+         (name (format nil "probe-~A" (get-universal-time)))
+         (directory (format nil "/etc/clustergeist-broker/credentials/~A/" name)))
+    ;; A character device isn't an installable definition, even when owned by root.
+    (assert (not (probe-file directory)))
+    (expect-denied ctl "add" name "--definition" "/dev/null")
+    (assert (not (probe-file directory)))
+    (run ctl "status")))
 
 (let ((args (cdr sb-ext:*posix-argv*)))
   (cond ((null args) (check-package))
