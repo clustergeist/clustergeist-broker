@@ -1,0 +1,36 @@
+#+title: Clustergeist broker deployment
+
+* Upgrade and rollback
+
+Keep a trusted copy of the previous release, its matching clients and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
+
+Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
+
+#+begin_src sh
+make
+sudo clustergeist-brokerctl lock --all
+sudo sh ./install-broker.sh --user alice
+sudo clustergeist-brokerctl status
+#+end_src
+
+Expect every profile to be locked. Check the installed binaries, unit and package receipt if the installer reports modifications. Switch the client and broker together. Test one profile using a read-only operation before unlocking others. To roll back, lock everything, repeat with the previous trusted build and select the matching client. Restore compatible profile directories while the service is stopped if needed. Keep the current installation receipt with its corresponding binaries and unit.
+
+* Migrate from a Luna instance
+
+1. Inventory each ~luna-broker@LOGIN~ instance, account, origin, CA and client. Back up the old configuration and client settings. Resolve duplicate names. The unified service grants one login access to all unlocked profiles. Separate installations with different trust boundaries instead of merging their grants.
+2. Lock each old instance using its matching console. Stop and disable it, for example ~sudo systemctl disable --now luna-broker@alice.service~. Check that no old socket accepts requests.
+3. Install the new service using the [[file:README.org][operator guide]]. Enroll afresh and switch matching clients to protocol v1 at ~/run/clustergeist-broker/broker.sock~. Verify a locked request, then a successful read, denial and filtered result. Verify that unsupported versions fail without fallback. Lock again before changing client versions.
+4. For rollback, lock and stop the new service. Restore the old configuration and matching client and start the original unit locked. Check access before unlocking. Never run both credential paths unlocked during migration.
+
+For trixd, test the broker callback separately from OpenBao Agent delivery. Verify login, identity, renewal, denial and revocation with the deployed server before retiring an existing path. For Slurm, test a short-lived site-issued token against the intended user and endpoint. Confirm that the token expires even during an indefinite unlock.
+
+* Removal
+
+To delete a profile, remove it while the service is running. To uninstall the service, run:
+
+#+begin_src sh
+sudo clustergeist-brokerctl lock --all
+sudo sh ./uninstall-broker.sh --system
+#+end_src
+
+Check that the unit and sockets are gone. The installer preserves accounts, group membership, configuration and encrypted credentials for reinstallation. Review these before reusing a numeric UID. Revoke upstream access separately.

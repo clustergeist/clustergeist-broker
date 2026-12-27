@@ -1,0 +1,70 @@
+(in-package #:clustergeist-broker)
+
+(defvar *audit-profile* nil)
+
+(defun forward-request (registry message body)
+  (let* ((name (check-name (getv message "profile")))
+         (session (with-registry (registry) (active-session registry name)))
+         (record (session-record session)) (origin (getv record "origin"))
+         (method (getv message "method")) (target (getv message "target"))
+         (headers (parse-headers (getv message "headers"))))
+    (setf *audit-profile* name)
+    (unless (= (hash-table-count message) 4) (fail "invalid-request"))
+    (check-request method target headers body)
+    (call-with-capacity
+     registry origin
+     (lambda ()
+       (let* ((*check-transfer* (lambda () (with-registry (registry) (active-session registry name session))))
+              (auth (progn
+                      (when (getv record "ca") (check-record record))
+                      (session-headers-for-call registry name session))))
+         (funcall *check-transfer*)
+         (multiple-value-bind (status fields bytes)
+             (funcall (registry-exchange registry) origin (getv record "ca")
+                      method target headers body auth)
+           ;; A late 401 for an older token must not invalidate a newer token.
+           (when (and (= status 401) (renewable-p session))
+             (with-registry (registry)
+               (when (eq auth (session-headers session)) (setf (session-headers session) nil))))
+           (multiple-value-bind (safe-fields safe-bytes filtered)
+               (filter-response record auth target status fields bytes)
+             (let ((reply (obj "status" status "headers" (wire-headers safe-fields)
+                               "filtered" (if filtered t :false))))
+               (with-registry (registry) (active-session registry name session))
+               (values reply safe-bytes)))))))))
+
+(defun public-error (error)
+  ;; Never serialize a Lisp condition, upstream diagnostic or user-supplied text.
+  (let ((code (and (typep error 'broker-error) (broker-error-code error))))
+    (if (and code (<= 1 (length code) 80)
+             (every (lambda (c) (find c "abcdefghijklmnopqrstuvwxyz0123456789_-")) code))
+        code "unavailable")))
+
+(defun handle-frame (registry stream control)
+  (multiple-value-bind (message body) (sb-sys:with-deadline (:seconds 5) (read-frame stream))
+    (if control
+        (progn
+          (unless (zerop (length body)) (fail "invalid-command"))
+          (setf *audit-profile* (let ((name (or (getv message "name") (getv message "record" "name"))))
+                                  (when name (check-name name))))
+          (values (control-command registry message) nil (getv message "command")))
+        (forward-request registry message body))))
+
+(defun serve-peer (registry socket expected-uid control id)
+  (let ((start (broker-boot-seconds)) (*audit-profile* nil)
+        (uid (broker-peer-uid socket)) (event (if control "control" "request")) (outcome "denied"))
+    (unwind-protect
+         (when (= uid expected-uid)
+           (setf (sb-bsd-sockets:non-blocking-mode socket) t)
+           (let ((stream (sb-bsd-sockets:socket-make-stream
+                          socket :input t :output t :element-type '(unsigned-byte 8))))
+             (multiple-value-bind (reply body action)
+                 (handler-case (handle-frame registry stream control)
+                   (sb-sys:deadline-timeout () (obj "error" "socket-timeout"))
+                   (error (e) (obj "error" (public-error e))))
+               (when action (setf event action))
+               (setf outcome (or (getv reply "error") (getv reply "status") "ok"))
+               (sb-sys:with-deadline (:seconds 5) (write-frame stream reply body)))))
+      (format *error-output* "~&id=~D uid=~D event=~A profile=~A result=~A ms=~D~%"
+              id uid event (or *audit-profile* "-") outcome
+              (round (* 1000 (- (broker-boot-seconds) start)))))))

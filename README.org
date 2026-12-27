@@ -1,0 +1,89 @@
+#+title: clustergeist-broker
+
+Delegate an HTTPS account to a local Linux login without giving the client its password or token. An operator unlocks a named profile on a separate terminal. From a client library or [[https://github.com/lambda-symbolics/autolith][Autolith]], send the API request you want over a Unix socket. The broker attaches authentication and sends the request to the profile's HTTPS origin. The upstream service decides whether to authorize it.
+
+*Choose the account for the access you want to grant.* Every process with the configured UID and socket access can use every unlocked profile, including for writes. For inventory, provision a read-only account upstream. If you already have a profile, skip to [[*Client interface][Client interface]].
+
+* Service profiles
+
+- ~luna~: [[https://github.com/clustervision/luna2-daemon][Luna 2.2]] password login at ~/token~, with ~x-access-tokens~ for API calls. The login format and private-field rules target the [[https://github.com/v7x/cl-luna-client][2.2 client]].
+- ~trixd~: v1 password login at ~/api/v1/auth/token~, with bearer authentication. Check that your server accepts JSON ~username~ and ~password~ and returns a JWT in ~token~.
+- ~slurm~: a JWT and corresponding username for a direct, TLS-protected [[https://slurm.schedmd.com/rest.html][Slurm REST]] endpoint accepting ~X-SLURM-USER-NAME~ and ~X-SLURM-USER-TOKEN~. Verify the trusted issuer, user mapping and expiration at your site. A gateway expecting different authentication needs a matching profile type.
+- ~bearer~: a fixed bearer token for an HTTPS API. The account is a local label. Use this only with services whose responses and accessible operations you have reviewed.
+
+Check login, a read, a denial, expiry and revocation on your deployed API version before relying on a profile. For password profiles, the broker obtains a fresh JWT on demand after expiry or an API 401. A 403 does not trigger renewal. The broker returns the original HTTP result without retrying the operation. For fixed tokens, replace expired credentials. JWT expiration limits local use, but only the server can verify a token. Opaque tokens have no locally known expiration.
+
+* Build and install
+
+Use x86-64 or arm64 Linux with systemd, local accounts, SBCL with ASDF, GNU Make, GNU coreutils, ~cmp~, ~flock~, ~getent~, account management tools and ~sudo~. Install [[https://github.com/FiloSottile/age][age]] and [[https://curl.se/][curl]] with OpenSSL under ~/usr/bin~. Reference toolchain: SBCL 2.6, age 1.2.1 and curl 8.18. For tests, install OpenSSL 3 including ~libssl.so.3~.
+
+Keep the checkout, build directory, dependencies and compiler cache outside the client login's control. Build from the repository root as an ordinary user. Replace ~alice~ with a local, non-root login dedicated to the client:
+
+#+begin_src sh
+make
+build/clustergeist-brokerctl --help
+sudo sh ./install-broker.sh --user alice
+sudo clustergeist-brokerctl status
+#+end_src
+
+Expect the service to start with a profile table and no unlocked entries. Start a new login session for ~alice~ to pick up membership in ~clustergeist-clients~. Use one service per host. The service runs as ~clustergeist-broker~ and checks the client's numeric UID against ~/etc/clustergeist-broker/client-uid~. Use the same UID on upgrade.
+
+* Operator interface
+
+Work as root on a trusted terminal outside the client session. Use a unique profile name of 1 to 64 lowercase letters, digits, dots, hyphens or underscores, starting with a letter or digit. Use the service name only when adding a profile.
+
+#+begin_src sh
+clustergeist-brokerctl add luna lab
+clustergeist-brokerctl add trixd production
+clustergeist-brokerctl add slurm cluster01
+clustergeist-brokerctl status
+#+end_src
+
+For each profile, enter a bare origin such as ~https://controller.example.org:7050~, the account and an optional absolute CA file path. Leave the CA blank for system trust. Use a root-owned regular PEM file readable by the service, under trusted directories such as ~/etc/clustergeist-broker~. Review the displayed target. Enter the service password or token, then type and confirm a separate age passphrase. A blank passphrase at enrollment requests a generated passphrase displayed by age. Keep the passphrase outside Autolith.
+
+#+begin_src sh
+clustergeist-brokerctl unlock lab --duration 2h
+clustergeist-brokerctl unlock production --indefinite
+clustergeist-brokerctl status
+clustergeist-brokerctl lock lab
+clustergeist-brokerctl lock --all
+#+end_src
+
+Enter the profile's age passphrase at unlock. Use a positive integer followed by ~s~, ~m~, ~h~ or ~d~. Time starts after successful authentication and includes idle time and suspend. Renewal never extends the deadline. With ~--indefinite~, access lasts until lock, replacement, credential expiry or service restart. Check the remaining seconds or ~indefinite~ in ~status~.
+
+Starting a new unlock invalidates the old session before prompting. Failed login or decryption leaves the profile locked. A lock cancels pending unlocks and invalidates outstanding calls. If you lose the acknowledgement, check status. A write might have reached the service even if you received no result. Check upstream state before retrying.
+
+To rotate the credential, origin, account or custom CA, lock the profile, run ~clustergeist-brokerctl remove lab~ and enroll again. Removal locks the profile before deleting its local files. Revoke credentials separately: invalidate Luna or trixd sessions and rotate their account passwords through the service administrator, revoke bearer tokens at their issuer, and follow the Slurm site's JWT revocation or expiry procedure. Check whether outstanding JWTs can still be used after a password change.
+
+* Client interface
+
+For Common Lisp, start SBCL in the checkout. Load only the client system. Replace ~production~ and the target with an unlocked profile and a read-only endpoint from your API.
+
+#+begin_src lisp
+(load "load.lisp")
+(asdf:load-system "clustergeist-broker/client")
+(multiple-value-bind (status headers body filtered-p)
+    (clustergeist-broker:request "/run/clustergeist-broker/broker.sock"
+                                "production" "GET" "/api/v1/health")
+  (list status headers (length body) filtered-p))
+#+end_src
+
+Read the HTTP status, header pairs, byte count and filtering flag. A broker failure signals ~clustergeist-broker:broker-error~ instead of an HTTP status. See [[file:PROTOCOL.md][protocol v1]] for other languages, request limits and errors. See [[file:integrations/README.org][client integrations]] for optional Luna, trixd and Slurm transport callbacks. Configure these in the client process. Existing standalone clients and Lodes require a separate cutover.
+
+Supply the exact encoded target, application headers and body octets. The broker adds authentication and HTTP framing. It rejects conflicting authority, authentication and framing, verifies TLS, and uses a fresh curl process per transfer without ambient proxies or redirects. Open one connection per request. At most 24 client calls can run at once, with six per origin and six separate control workers.
+
+* Credential and response handling
+
+Under ~/etc/clustergeist-broker/credentials/NAME/~, keep ~NAME.age~ and ~NAME.json~ together. Only root can read this registry. The encrypted record includes the profile identity, endpoint, account and trust selection, including a custom CA digest. The operator process decrypts over private pipes and checks the record before sending it over the service-UID-verified control socket. Only root may connect for control operations. After restart all profiles are locked.
+
+Protect the operator terminal, journal, swap and hibernation images. Disable host crash collection for the broker, console and helpers, including piped core handlers. The programs set a zero core limit and disable their own dumpability. Releasing Lisp references cannot guarantee immediate erasure. Inspect ~journalctl -u clustergeist-broker.service~ for request IDs, UIDs, profile names, timing and outcomes. Enrollment and removal use the authpriv log.
+
+Ordinary responses pass through byte for byte. The broker withholds authentication headers and cookies, filters known JSON credential fields and applies additional checks to Luna data such as nested secret files, scripts and private diagnostics. Nonempty Luna responses must parse as JSON. Direct echoes of the credential or current authentication token, recognized token issuance responses and failed mandatory inspections result in a broker error. Treat filtered data as partial, even after a successful HTTP call. Never replace an upstream document from a partial copy.
+
+These checks cannot recognize every new field, transformation or secret in arbitrary data. Review all reachable APIs, especially token issuance and credential export, and restrict access at the service.
+
+* Deployment and tests
+
+For upgrades, rollback, migration and removal, see [[file:DEPLOYMENT.org][Deployment]]. Run ~make test~ for the standalone ASDF suites or ~make check~ as a non-root user for unit tests, a synthetic HTTPS fixture and package staging. The fixture uses local Unix sockets. Use ~BROKER_TEST_TCP=1 make check-broker~ for loopback TCP or ~make benchmark~ to compare direct and brokered throughput and latency. Use a disposable systemd VM for the [[file:tests/broker-systemd.lisp][live identity and service checks]].
+
+This project includes AI-generated code and has no documented independent security review. The JSON codec and Luna filtering rules derive from cl-luna-client. Licensed under [[file:LICENSE.txt][GPL-3.0-or-later]].

@@ -1,0 +1,62 @@
+#+title: Common Lisp client integrations
+
+Use the [[../README.org][local broker]] from a client library without supplying login credentials. Start SBCL in the repository root with your chosen client and its dependencies registered with ASDF. Load these definitions first:
+
+#+begin_src lisp
+(require :asdf)
+(asdf:load-asd (truename "clustergeist-broker.asd"))
+(asdf:load-asd (truename "clustergeist-integrations.asd"))
+(defparameter *socket* "/run/clustergeist-broker/broker.sock")
+#+end_src
+
+Pick one example and replace the profile name with an unlocked profile from your operator. These examples construct clients in the current Lisp process. They do not reconfigure standalone executables or Lodes.
+
+* Luna 2.2
+
+#+begin_src lisp
+(asdf:load-system "clustergeist-integrations/luna")
+(defparameter *lab*
+  (luna:make-client :transport (clustergeist-integrations:make-luna-transport *socket* "lab")))
+#+end_src
+
+Use ~*lab*~ with [[https://github.com/v7x/cl-luna-client][cl-luna-client]]. The transport uses Luna's internal ~http-url~ encoder. Response headers use Luna's hash table representation, with the last value per key. Expect JSON responses or empty bodies.
+
+* trixd OpenAPI client
+
+#+begin_src lisp
+(asdf:load-system "clustergeist-integrations/trixd")
+(defparameter *production*
+  (trixd:make-broker-client
+   "production" (clustergeist-integrations:make-trixd-call *socket*)
+   :allow '("health")
+   :audit (lambda (event) (write-line (trixd:encode event) *trace-output*))))
+(gethash "status" (trixd:health *production*))
+#+end_src
+
+Expect a status string and an audit event. Select operations locally with ~:allow~. Use the ~cl-trixd-client~ version with ~make-broker-client~. Its callback receives operation names and arguments. The bridge uses private ~lookup~, ~request-parts~, ~%client~ and ~send-request~ functions to construct HTTP requests and interpret responses in the client process. Check compatibility before upgrading. Use the broker constructor instead of a standalone session or an Agent delivery file.
+
+* Slurm REST
+
+#+begin_src lisp
+(asdf:load-system "cl-slurm-rest")
+(asdf:load-system "clustergeist-integrations")
+(defparameter *cluster*
+  (slurm:make-client :base-url "https://broker.invalid"
+                     :transport (clustergeist-integrations:make-slurm-transport
+                                 *socket* "cluster01")))
+#+end_src
+
+Keep the literal placeholder URL. The callback checks and strips just this origin. Configure the actual JWT-enabled [[https://slurm.schedmd.com/rest.html][Slurm REST]] endpoint in the broker profile. Use the seven-argument transport interface of ~cl-slurm-rest~. For ~:stream~ responses, close the in-memory octet stream after reading. The local exchange timeout is the sum of the client connect and read timeouts.
+
+* Filtered responses and testing
+
+The callbacks signal ~clustergeist-integrations:filtered-response~ before returning a partial document. A client library may wrap that condition as a transport failure. Check upstream state before repeating a write. For display of partial data, use ~clustergeist-broker:request~ directly and inspect its fourth value before using the result.
+
+Run the callback tests without a live service. For the last three, register the corresponding client systems with ASDF. The Slurm test uses the generated v0.0.44 ping operation. Expect each test to complete without an error.
+
+#+begin_src lisp
+(asdf:test-system "clustergeist-integrations")
+(asdf:test-system "clustergeist-integrations/luna")
+(asdf:test-system "clustergeist-integrations/trixd")
+(asdf:test-system "clustergeist-integrations/slurm-tests")
+#+end_src
