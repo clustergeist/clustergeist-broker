@@ -44,24 +44,24 @@ With stored secret `held-secret` and body `{"x":"held\u002dsecret"}` labelled `a
 
 Simple explanation: a JSON reader turns `\u002d` back into `-`, so the client receives `held-secret`. The broker's raw byte search misses that spelling (`broker/operations.lisp:102-103`), and because the body is labelled octet-stream it skips JSON parsing and the decoded echo check (`broker/operations.lisp:104-109`).
 
-A client drop rule for that field does not help while Finding 2 remains: the rule is not applied to an octet-stream body. Once Finding 2 parses such JSON, the existing echo check runs before drops and rejects a known credential even when a drop rule also matches. Without an applicable response rule, the automatic echo check is the only protection and it is bypassed by the mislabelled JSON.
+Field drop rules are structural: a matching `names`, `nameContains`, parent or ancestor selector removes the whole field regardless of its value. When a field is selected for removal, the broker does not need to look at the credential's spelling. `check-json-echoes` is a separate backstop for a known credential appearing in a parsed JSON value anywhere in the response, including under a field the client did not configure, and compares decoded values rather than trying escape variants. The raw byte search at `broker/operations.lisp:102-103` is only the fallback for non-JSON bodies.
 
-This requires an upstream to mislabel JSON as `application/octet-stream` and encode a known secret with a JSON escape. Ordinary serializers for the intended Luna, Trixd and Slurm APIs emit `application/json` and do not normally escape hyphens, so this is a defense-in-depth limitation for profiles that do not otherwise parse responses.
+A client drop rule for that field does not help while Finding 2 remains because the octet-stream body is not parsed at all. Once Finding 2 parses JSON when rules exist, matching field rules remove fields and `check-json-echoes` still rejects a parsed response that contains a known credential elsewhere. `check-json-echoes` runs before drops, so a known credential in a parsed response is rejected as `unsafe_response`, not merely blanked, as documented in `PROTOCOL.md`. Profiles with no response rules remain exposed to the automatic-echo gap if JSON detection stays content-type dependent.
 
-Disposition: no separate fix required beyond Finding 2 for profiles with response rules. Record as a known limitation for unfiltered profiles if JSON detection remains content-type dependent.
+Disposition: no separate fix required beyond Finding 2 for profiles with response rules. Do not add per-spelling echo variants. Record unfiltered octet-stream JSON as a known limitation if detection stays content-type dependent.
 
-## 4. Scoped non-JSON responses lose upstream status (Medium, proposed pass-through)
+## 4. Scoped non-JSON responses lose upstream status (Medium, accepted limitation)
 
 For a drop rule scoped to `/issue`, an upstream `503` with `Content-Type: text/plain` and body `Service Unavailable` produces `filter_failed` rather than the upstream status and body (`broker/operations.lisp:104-112`). This follows from requiring a JSON object or array whenever any matching rule is path-scoped (`DEFINITIONS.md:95-99`). It conflicts with the original requirement to preserve upstream status and unrelated data, including on errors (`.agent-docs/response-policy-audit.md:7`).
 
 Intended-client impact:
 
-- Luna and Trixd define `requireJson: true`, so they already reject every nonempty non-JSON response with `filter_failed`; removing the path-scoped JSON requirement does not change them.
+- Luna and Trixd define `requireJson: true`, so they already reject every nonempty non-JSON response with `filter_failed`.
 - Slurm defines `requireJson: false`. Its API client decodes JSON responses. Its old `denyPaths` concerned the token route, which previously rejected every response; ordinary non-token responses remain outside any path-scoped rule.
 
-Recommended simple behavior: a path match alone should not require JSON. Parse when `requireJson` is true or when the response is detected as JSON, apply the matching rules, and otherwise pass the non-JSON response through at its upstream status after the normal raw echo check. This removes the scoped-path JSON requirement and object/array gate rather than adding branches. Keep `filter_failed` for declared JSON that cannot be parsed, duplicate keys and explicit `requireJson` failures.
+Decision: continue requiring JSON for nonempty responses on login and path-scoped routes. Keep the current `filter_failed` behavior for non-JSON responses there. `requireJson` keeps its existing true/false meaning for every other nonempty body. Passing non-JSON responses through was considered and rejected.
 
-Disposition: proposed pass-through with known limitation that path-scoped field rules cannot inspect non-JSON bodies. Confirm before changing behavior and tests.
+Disposition: accepted known limitation. Non-JSON responses on a login or path-scoped route lose the upstream status and body in exchange for fail-closed filtering; `DEFINITIONS.md:95-99` already documents the requirement. Intended clients are not expected to change: Luna and Trixd set `requireJson: true`, and Slurm's path-scoped rules cover the token route that previously rejected all responses.
 
 ## Dismissed claims
 
@@ -70,5 +70,5 @@ Disposition: proposed pass-through with known limitation that path-scoped field 
 
 ## Limits
 
-- No files were changed by the review.
+- No broker files were changed by the review.
 - Findings 1 and 2 were verified through direct broker functions, not through the full HTTPS daemon with a purpose-built normalizing or octet-stream upstream.
