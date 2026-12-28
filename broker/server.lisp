@@ -10,13 +10,22 @@
          (method (getv message "method")) (target (getv message "target"))
          (headers (parse-headers (getv message "headers"))))
     (setf *audit-profile* name)
-    (unless (= (hash-table-count message) 4) (fail "invalid-request"))
+    (unless (and (member (hash-table-count message) '(4 5))
+                 (every (lambda (key) (nth-value 1 (gethash key message)))
+                        '("profile" "method" "target" "headers"))
+                 (or (= (hash-table-count message) 4)
+                     (nth-value 1 (gethash "bodySecrets" message))))
+      (fail "invalid-request"))
     (check-request method target headers body (definition-header-keys definition))
     (call-with-capacity
      registry origin
      (lambda ()
        (let ((*check-transfer* (lambda () (with-registry (registry) (active-session registry name session)))))
          (when (getv record "ca") (check-record record))
+          (multiple-value-bind (references present) (gethash "bodySecrets" message)
+            (when present
+              (check-injection-headers headers definition)
+              (setf body (inject-body-secrets body references (getv record "bodySecrets")))))
            (multiple-value-bind (auth) (session-headers-for-call registry name session)
            (funcall *check-transfer*)
            (multiple-value-bind (status fields bytes)

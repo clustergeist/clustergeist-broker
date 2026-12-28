@@ -7,7 +7,11 @@
   unlock NAME --indefinite         Unlock until locked or restarted
   status                           List profiles and remaining time
   lock NAME | lock --all           Cancel pending and active sessions
-  remove NAME                      Lock and delete the local enrollment")
+  remove NAME                      Lock and delete the local enrollment
+  secret-add PROFILE NAME          Add a named body secret
+  secret-replace PROFILE NAME      Replace a named body secret
+  secret-remove PROFILE NAME       Remove a named body secret
+  secret-list PROFILE              List body secret names")
 
 (defun parse-lifetime (args)
   (when (equal args '("--indefinite")) (return-from parse-lifetime :null))
@@ -131,9 +135,13 @@
         (unwind-protect
              (progn
                (check-fields metadata (stored-metadata name :verify t))
-               (check-fields record (bind-secret metadata secret))
-               (control-call (unlock-message record seconds authorization)))
-          (when (stringp secret) (fill secret #\Null))))))
+                (check-record-binding record metadata)
+                (control-call (unlock-message record seconds authorization)))
+          (when (stringp secret) (fill secret #\Null))
+          (let ((secrets (getv record "bodySecrets")))
+            (when (hash-table-p secrets)
+              (maphash (lambda (key value) (declare (ignore key))
+                         (when (stringp value) (fill value #\Null))) secrets)))))))
   (format t "Unlocked ~A.~%" name))
 
 (defun show-status (profiles)
@@ -152,6 +160,44 @@
     (when (find-if-not (lambda (active) (member (getv active "name") names :test #'equal)) profiles)
       (fail "registry-mismatch"))))
 
+(defun edit-body-secrets (profile operation &optional name)
+  (check-name profile)
+  (when name (check-name name))
+  (with-captured-profile
+   profile
+   (lambda (metadata directory-fd file-fd)
+     (with-open-stream (tty (open-operator-tty))
+       (show-target tty metadata)
+       (write-line "Decrypt the current record with its existing passphrase." tty)
+       (let* ((record (run-age tty (list "-d" (captured-record-path file-fd))))
+              (credential (getv record "secret"))
+              (secrets (or (getv record "bodySecrets") (make-hash-table :test 'equal))))
+         (unwind-protect
+              (progn
+                (check-record-binding record metadata)
+                (if (eq operation :list)
+                    (format t "~{~A~%~}" (sort (loop for key being the hash-keys of secrets collect key) #'string<))
+                    (progn
+                      (multiple-value-bind (old present) (gethash name secrets)
+                        (declare (ignore old))
+                        (when (and (eq operation :add) present) (fail "duplicate-secret"))
+                        (when (and (member operation '(:replace :remove)) (not present))
+                          (fail "unknown-secret")))
+                      (if (eq operation :remove)
+                          (remhash name secrets)
+                          (setf (gethash name secrets) (prompt-line tty "Body secret: " :secret t)))
+                      (setf (gethash "version" record) 1 (gethash "bodySecrets" record) secrets)
+                      (check-record-binding record metadata)
+                      (write-line "Choose a new encryption passphrase for the updated record." tty)
+                      (finish-output tty)
+                      (publish-record-update profile metadata directory-fd file-fd record
+                                             (lambda (data path) (encrypt-profile tty data path)))
+                      (format t "Updated ~A (locked).~%" profile))))
+           (when (stringp credential) (fill credential #\Null))
+           (when (hash-table-p secrets)
+             (maphash (lambda (key value) (declare (ignore key))
+                        (when (stringp value) (fill value #\Null))) secrets))))))))
+
 (defun run-console (args)
   (let ((command (first args)) (name (second args)))
     (cond ((equal args '("--help")) (write-line *brokerctl-usage*))
@@ -159,6 +205,13 @@
            (enroll-profile name (fourth args)))
           ((equal command "unlock")
            (unlock-profile (check-name name) (parse-lifetime (cddr args))))
+          ((and (equal command "secret-list") (= 2 (length args)))
+           (edit-body-secrets name :list))
+          ((and (member command '("secret-add" "secret-replace" "secret-remove") :test #'equal)
+                (= 3 (length args)))
+           (edit-body-secrets name (cond ((equal command "secret-add") :add)
+                                         ((equal command "secret-replace") :replace)
+                                         (t :remove)) (third args)))
           ((equal args '("status")) (show-status (getv (control-call (obj "command" "status")) "profiles")))
           ((equal args '("lock" "--all")) (control-call (obj "command" "lock")))
           ((and (equal command "lock") (= 2 (length args)))

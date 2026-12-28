@@ -13,7 +13,7 @@
                    "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
                                      (obj "header" "X-Actor" "value" "{account}"))
                    "response" (obj "dropHeaders" #("Authorization" "Set-Cookie" "X-Grant" "X-Actor")
-                                   "filter" (obj "requireJson" #("/issue" "/broken" "/malformed")
+                                    "filter" (obj "requireJson" #("/issue" "/broken" "/malformed" "/secret-echo")
                                                  "drop" (if drop (vector drop) #()))))))
     (parse-definition (encode-json data))))
 
@@ -24,11 +24,13 @@
 
 (defun fixture-unlock (control fixture name &key (seconds 60) drop
                                              (authorization (fixture-prepare control name)))
-  (let ((metadata (profile-metadata name (fixture-definition drop)
-                                    (fixture:origin fixture) "test" (fixture:certificate fixture))))
+  (let* ((metadata (profile-metadata name (fixture-definition drop)
+                                     (fixture:origin fixture) "test" (fixture:certificate fixture)))
+         (record (bind-secret metadata (fixture-credential name))))
+    (setf (gethash "version" record) 1
+          (gethash "bodySecrets" record) (obj "bmc" "synthetic-password"))
     (call-socket control (obj "command" "unlock" "authorization" authorization
-                              "record" (bind-secret metadata (fixture-credential name))
-                              "seconds" seconds) nil)))
+                              "record" record "seconds" seconds) nil)))
 
 (defmacro expect-rejection (&body body)
   `(handler-case (progn ,@body (error "Expected a broker rejection"))
@@ -64,6 +66,34 @@
                                                     :test #'string-equal))
                                 (fixture:wire-headers brokered)))))))
 
+(defun verify-body-secrets (fixture control socket)
+  (fixture-unlock control fixture "secret" :drop #("bmc" "password"))
+  (let* ((headers '(("Content-Type" . "application/json")))
+         (body (utf8 "{ \"bmc\": {\"password\":null}, \"x\": 1 }"))
+         (before (length (fixture:history fixture))))
+    (assert (equal "invalid-request"
+                   (expect-rejection (request socket "secret" "POST" "/secret-echo"
+                                              :headers headers :body body
+                                              :body-secrets '(("/bmc/password" . "missing"))))))
+    (assert (= before (length (fixture:history fixture))))
+    (multiple-value-bind (status fields bytes filtered)
+        (request socket "secret" "POST" "/secret-echo" :headers headers :body body
+                 :body-secrets '(("/bmc/password" . "bmc")))
+      (declare (ignore fields))
+      (assert (= status 200))
+      (assert filtered)
+      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}, \"x\": 1 }")))
+    (let ((wire (first (fixture:history fixture))))
+      (assert (equal (text (fixture:wire-body wire))
+                     "{ \"bmc\": {\"password\":\"synthetic-password\"}, \"x\": 1 }")))
+    ;; A different response policy leaves an echo visible to the caller.
+    (multiple-value-bind (status fields bytes filtered)
+        (request socket "test" "POST" "/secret-echo" :headers headers :body body
+                 :body-secrets '(("/bmc/password" . "bmc")))
+      (declare (ignore fields))
+      (assert (= status 200))
+      (assert (not filtered))
+      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"synthetic-password\"}, \"x\": 1 }")))))
 (defun verify-boundaries (fixture socket)
   (let ((before (fixture:history fixture)))
     (expect-rejection (request socket "test" "GET" "https://example.invalid/"))
@@ -174,6 +204,7 @@
            (assert (not (search (fixture-credential name) (encode-json status))))))
        (verify-forwarding fixture socket)
        (verify-boundaries fixture socket)
+        (verify-body-secrets fixture control socket)
        (verify-definition-policy fixture other socket)
        (verify-concurrency fixture other socket control)
        (when (equal "1" (uiop:getenv "BROKER_BENCHMARK"))

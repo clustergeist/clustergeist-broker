@@ -35,6 +35,19 @@ The HTTPS origin is fixed by the profile. The transport accepts:
 
 Omit every header injected by the profile, including account-only headers. Reserved names also include `Authorization`, `Cookie`, `Cookie2`, `X-Auth-Token`, `X-Api-Key`, `X-Access-Tokens`, `X-*-User-Name` and `X-*-User-Token`. For collision checks, names are case-insensitive and underscores count as hyphens.
 
+## Body secrets
+
+For a JSON request, reference an operator-provisioned secret by name without sending its value. Add `bodySecrets` to the metadata, for example:
+
+```json
+{"profile":"lab","method":"POST","target":"/v1/items","headers":[["Content-Type","application/json"]],"bodySecrets":[{"pointer":"/bmc/password","secret":"rack17-bmc"}]}
+```
+
+The body must contain `null` at `/bmc/password`. The broker replaces that value with the secret encoded as a JSON string. Other body bytes are preserved. Provide a nonempty array of references with exact RFC 6901 pointers. Each must name an existing `null` value; the root, duplicate and overlapping destinations are rejected. JSON must be UTF-8 with unique object keys. Use a single JSON content type and omit incompatible content encodings and body digests.
+
+All clients of an unlocked profile can use its named body secrets. The upstream service can echo a secret, retain it for later reads or forward it to a destination. Response filtering applies only as configured; it is not a guarantee against disclosure. Choose references and operations accordingly.
+
+Older brokers reject the extra metadata field. Do not retry without it: a literal `null` may have different effects. As with other writes, check upstream state before retrying after a timeout.
 ## Reply
 
 An upstream HTTP response, including a denial, has an integer status, an ordered header array and a boolean filtering signal. For example:
@@ -76,4 +89,4 @@ Treat unknown error codes as failures. A transport failure, timeout or missing r
   (values status headers bytes filtered-p))
 ```
 
-Pass `:body` as a `(vector (unsigned-byte 8))`, or omit it for an empty body. Pass and receive headers as lists of string pairs. To verify the peer before sending data, pass `:verify-peer` a function of the connected SBCL socket that signals an error on mismatch. The client uses a 120-second I/O deadline, subject to shorter enclosing deadlines. Handle `clustergeist-broker:broker-error` and inspect `clustergeist-broker:broker-error-code` for broker and wire failures.
+Pass `:body` as a `(vector (unsigned-byte 8))`, or omit it for an empty body. For injection, pass `:body-secrets` as an alist of JSON pointers and provisioned names, for example `'(("/bmc/password" . "rack17-bmc"))`. Pass and receive headers as lists of string pairs. To verify the peer before sending data, pass `:verify-peer` a function of the connected SBCL socket that signals an error on mismatch. The client uses a 120-second I/O deadline, subject to shorter enclosing deadlines. Handle `clustergeist-broker:broker-error` and inspect `clustergeist-broker:broker-error-code` for broker and wire failures.

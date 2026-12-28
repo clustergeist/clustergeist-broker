@@ -82,6 +82,8 @@
            (values (if (string= target "/issue?status=403") "403 Forbidden" "200 OK")
                    (bytes "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"sam\"}")
                    '("Content-Type: application/json" "Digest: fixture")))
+          ((string= target "/secret-echo")
+           (values "200 OK" (wire-body wire) '("Content-Type: application/json")))
           ((string= target "/broken")
            (values "200 OK" (bytes "invalid") '("Content-Type: application/json")))
           (t (values "200 OK" (wire-body wire))))))

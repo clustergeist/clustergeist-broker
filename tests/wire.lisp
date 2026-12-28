@@ -22,6 +22,10 @@
         (target "/x%2Fy?q=1&q=2")
         (headers '(("X-Trace" . "one") ("X-Trace" . "two") ("If-Match" . "\"a\"")))
         (body (make-array 1048576 :element-type '(unsigned-byte 8))))
+    (dolist (invalid (list nil '(("/x" . 9)) '("bad")))
+      (handler-case (progn (request path "lab" "POST" "/" :body-secrets invalid)
+                           (error "Accepted invalid body secret references"))
+        (broker-error (e) (assert (equal "invalid-request" (broker-error-code e))))))
     (dotimes (i (length body)) (setf (aref body i) (mod i 256)))
     (unwind-protect
          (progn
@@ -54,7 +58,8 @@
                         (sb-bsd-sockets:socket-close peer)))))
              (let ((worker (sb-thread:make-thread #'serve)))
                (multiple-value-bind (status returned bytes filtered)
-                   (request path "lab" "PATCH" target :headers headers :body body)
+                    (request path "lab" "PATCH" target :headers headers :body body
+                             :body-secrets '(("/bmc/password" . "rack17-bmc")))
                  (assert (= status 403))
                  (assert (equal returned headers))
                  (assert (equalp bytes body))
@@ -62,7 +67,11 @@
                (let ((query (sb-thread:join-thread worker)))
                  (assert (equal (getv query "profile") "lab"))
                  (assert (equal (getv query "method") "PATCH"))
-                 (assert (equal (getv query "target") target))))))
+                  (assert (equal (getv query "target") target))
+                  (let ((secrets (getv query "bodySecrets")))
+                    (assert (= 1 (length secrets)))
+                    (assert (equal "/bmc/password" (getv (aref secrets 0) "pointer")))
+                    (assert (equal "rack17-bmc" (getv (aref secrets 0) "secret"))))))))
       (sb-bsd-sockets:socket-close listener))))
 
 (defun test-wire ()

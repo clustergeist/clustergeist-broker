@@ -164,6 +164,40 @@
     (maphash (lambda (key value) (setf (gethash key record) value)) metadata)
     record))
 
+(defconstant +body-secret-count-limit+ 64)
+
+(defun check-record (record)
+  "Validate both legacy and versioned encrypted records."
+  (let* ((definition (parse-definition (getv record "definition")))
+         (metadata (profile-metadata (getv record "name") definition
+                                     (getv record "origin") (getv record "account")
+                                     (getv record "ca")))
+         (expected (bind-secret metadata (getv record "secret"))))
+    (multiple-value-bind (version present) (gethash "version" record)
+      (when present
+        (unless (eql version 1) (fail "invalid-record"))
+        (let ((secrets (getv record "bodySecrets")))
+          (unless (and (hash-table-p secrets)
+                       (<= (hash-table-count secrets) +body-secret-count-limit+))
+            (fail "invalid-record"))
+          (maphash (lambda (name value)
+                     (check-name name)
+                     (unless (and (stringp value) (<= 1 (length (utf8 value)) 4094))
+                       (fail "invalid-record")))
+                   secrets)
+          (setf (gethash "version" expected) 1
+                (gethash "bodySecrets" expected) secrets))))
+    (check-fields record expected)
+    definition))
+
+(defun check-record-binding (record metadata)
+  (check-record record)
+  (let ((expected (bind-secret metadata (getv record "secret"))))
+    (when (nth-value 1 (gethash "version" record))
+      (setf (gethash "version" expected) 1
+            (gethash "bodySecrets" expected) (getv record "bodySecrets")))
+    (check-fields record expected)))
+
 (sb-alien:define-alien-routine ("tcgetpgrp" tty-group) sb-alien:int (fd sb-alien:int))
 (sb-alien:define-alien-routine ("tcsetpgrp" set-tty-group) sb-alien:int
   (fd sb-alien:int) (group sb-alien:int))
@@ -248,3 +282,52 @@
            (when (probe-file (profile-directory name)) (fail "duplicate-profile"))
            (sb-posix:rename stage (profile-directory name))
            (sync-directory *credential-root*)))))))
+
+(defun same-file-p (a b)
+  (and (= (sb-posix:stat-dev a) (sb-posix:stat-dev b))
+       (= (sb-posix:stat-ino a) (sb-posix:stat-ino b))))
+
+(defun with-captured-profile (name function)
+  "Capture and hold the profile and ciphertext identities through FUNCTION."
+  (let (directory-fd file-fd metadata)
+    (unwind-protect
+         (progn
+           (with-registry-update
+            (lambda ()
+              (setf metadata (stored-metadata name :verify t))
+              (let ((path (checked-profile-file name "age")))
+                (setf directory-fd (sb-posix:open (profile-directory name)
+                                                  (logior sb-posix:o-directory sb-posix:o-nofollow))
+                      file-fd (sb-posix:open path (logior sb-posix:o-rdonly sb-posix:o-nofollow))))))
+           (funcall function metadata directory-fd file-fd))
+      (when file-fd (sb-posix:close file-fd))
+      (when directory-fd (sb-posix:close directory-fd)))))
+
+(defun captured-record-path (fd)
+  ;; age runs as the same user and opens the captured parent descriptor via procfs.
+  (format nil "/proc/~D/fd/~D" (sb-posix:getpid) fd))
+
+(defun publish-record-update (name metadata directory-fd file-fd record encrypt
+                              &optional (control #'control-call))
+  (check-record-binding record metadata)
+  (with-staging-directory name
+    (lambda (stage)
+      (let ((path (profile-file name "age" stage)))
+        (funcall encrypt record path)
+        (sb-posix:chmod path #o600)
+        (with-open-file (file path :element-type '(unsigned-byte 8))
+          (unless (<= 1 (file-length file) +encrypted-limit+) (fail "invalid-record"))
+          (sb-posix:fsync (sb-sys:fd-stream-fd file)))
+        (with-registry-update
+         (lambda ()
+           (check-fields metadata (stored-metadata name :verify t))
+           (unless (and (same-file-p (sb-posix:fstat directory-fd)
+                                     (sb-posix:lstat (profile-directory name)))
+                        (same-file-p (sb-posix:fstat file-fd)
+                                     (sb-posix:lstat (checked-profile-file name "age"))))
+             (fail "binding-changed"))
+           (funcall control (obj "command" "lock" "name" name))
+           (sb-posix:rename path (profile-file name "age"))
+           ;; A failure here is an uncertain durability outcome, not a rollback.
+           (handler-case (sync-directory (profile-directory name))
+             (error () (fail "record-durability-uncertain")))))))))

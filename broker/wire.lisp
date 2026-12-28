@@ -97,16 +97,26 @@
     (sb-bsd-sockets:socket-error () (fail "socket-error"))
     (stream-error () (fail "socket-error"))))
 
-(defun request (socket-path profile method target &key headers body verify-peer)
-  "Send one API request without retries. Return status, header alist, octets and filtered-p."
+(defun request (socket-path profile method target &key headers body verify-peer
+                                                   (body-secrets nil body-secrets-p))
+  "Send one API request without retries. BODY-SECRETS is an alist of pointers and names.
+Return status, header alist, octets and filtered-p."
   (unless (and (stringp profile) (stringp method) (stringp target))
     (fail "invalid-request"))
-  (multiple-value-bind (reply bytes)
-      (call-socket socket-path
-                   (obj "profile" profile "method" method "target" target
-                        "headers" (wire-headers headers))
-                   body :verify-peer verify-peer)
-    (let ((status (getv reply "status")) (filtered (getv reply "filtered")))
-      (unless (and (typep status '(integer 100 599)) (member filtered '(t :false)))
-        (fail "invalid-reply"))
-      (values status (parse-headers (getv reply "headers")) bytes (eq filtered t)))))
+  (let ((metadata (obj "profile" profile "method" method "target" target
+                       "headers" (wire-headers headers))))
+    (when body-secrets-p
+      (unless (and (consp body-secrets) (listp body-secrets)
+                   (every (lambda (pair) (and (consp pair) (stringp (car pair))
+                                              (stringp (cdr pair))))
+                          body-secrets))
+        (fail "invalid-request"))
+      (setf (gethash "bodySecrets" metadata)
+            (map 'vector (lambda (pair) (obj "pointer" (car pair) "secret" (cdr pair)))
+                 body-secrets)))
+    (multiple-value-bind (reply bytes)
+        (call-socket socket-path metadata body :verify-peer verify-peer)
+      (let ((status (getv reply "status")) (filtered (getv reply "filtered")))
+        (unless (and (typep status '(integer 100 599)) (member filtered '(t :false)))
+          (fail "invalid-reply"))
+        (values status (parse-headers (getv reply "headers")) bytes (eq filtered t))))))

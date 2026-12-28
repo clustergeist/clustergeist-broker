@@ -111,6 +111,7 @@
 (defun test-sessions ()
   (test-profile-isolation)
   (test-unlock-authorizations)
+  (test-injection-before-renewal)
   (let* ((record (session-test-record "lab" "password-login" "https://test.invalid"
                                       "fixture" "fixture-password"))
          (message (obj "profile" "lab" "method" "PUT" "target" "/example" "headers" #()))
@@ -207,3 +208,30 @@
       (setf (session-expiry (current)) 0)
       (deny "locked" #'send)
       (assert (zerop (length (state)))))))
+
+(defun test-injection-before-renewal ()
+  ;; Exercise the daemon's request path with an expired renewable credential.
+  (let* ((registry (make-registry))
+         (record (session-test-record "lab" "password-login" "https://test.invalid" "fixture" "fixture-password"))
+         (logins 0) (exchanges 0)
+         (message (obj "profile" "lab" "method" "POST" "target" "/example"
+                       "headers" #(#("Content-Type" "application/json"))
+                       "bodySecrets" (vector (obj "pointer" "/password" "secret" "bmc")))))
+    (setf (gethash "version" record) 1 (gethash "bodySecrets" record) (obj "bmc" "fixture-secret"))
+    (setf (registry-login registry)
+          (lambda (profile definition)
+            (incf logins)
+            (values (injection-headers definition (getv profile "account") "fixture-token")
+                    (+ (get-universal-time) 100) "fixture-token"))
+          (registry-exchange registry)
+          (lambda (&rest args) (declare (ignore args)) (incf exchanges) (values 200 nil (utf8 "{}"))))
+    (let ((authorization (getv (control-command registry (obj "command" "prepare" "name" "lab")) "authorization")))
+      (control-command registry (obj "command" "unlock" "record" record "seconds" 60 "authorization" authorization)))
+    (assert (= logins 1))
+    (setf (session-expiry (active-session registry "lab")) 0)
+    (assert (equal "invalid-request"
+                   (handler-case (progn (forward-request registry message (utf8 "{\"password\":false}")) nil)
+                     (broker-error (e) (broker-error-code e)))))
+    (assert (and (= logins 1) (zerop exchanges)))
+    (assert (= 200 (getv (forward-request registry message (utf8 "{\"password\":null}")) "status")))
+    (assert (and (= logins 2) (= exchanges 1)))))

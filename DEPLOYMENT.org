@@ -24,6 +24,21 @@ sudo clustergeist-brokerctl status
 
 Expect every profile to be locked. Check the installed binaries, unit and package receipt if the installer reports modifications. Switch the client and broker together. Test one profile using a read-only operation before unlocking others. To roll back, lock everything, repeat with the previous trusted build and select the matching client. Restore compatible profile directories while the service is stopped if needed. Keep the current installation receipt with its corresponding binaries and unit.
 
+* Provision body secrets
+
+An unlocked profile permits its clients to reference any of its named body secrets in JSON requests. The upstream can echo or store values, or send them to downstream destinations. Review the API and its response filtering accordingly.
+
+#+begin_src sh
+sudo clustergeist-brokerctl secret-add lab bmc
+sudo clustergeist-brokerctl secret-list lab
+sudo clustergeist-brokerctl secret-replace lab bmc
+sudo clustergeist-brokerctl secret-remove lab bmc
+sudo clustergeist-brokerctl unlock lab
+#+end_src
+
+Enter values at the non-echoing terminal prompt. To list or edit, decrypt the current record with its existing age passphrase. Each edit prompts for a new encryption passphrase, which may be the same as the old one. A successful edit locks the profile and invalidates pending unlocks. Unlock it again with the new passphrase. A request already submitted cannot be recalled. If the broker reports ~record-durability-uncertain~, verify the installed record before unlocking.
+
+Upgrade the daemon before using the new record format or body-secret requests. An older daemon cannot unlock a versioned record. See the [[file:PROTOCOL.md#body-secrets][client protocol]] for JSON pointers and compatibility.
 * Replace a definition
 
 Compare the new definition with the enrolled policy, including covered paths, redacted field values and dropped headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.

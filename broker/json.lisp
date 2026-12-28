@@ -16,7 +16,7 @@
 With REJECT-DUPLICATES, reject repeated object keys after decoding escapes.
 With PRESERVE-NUMBERS, return validated numeric lexemes as JSON-NUMBER objects.
 VALUE-CALLBACK, if supplied, receives the path and character bounds of each value.
-Array elements are represented by :ARRAY in the path."
+Array elements are represented by zero-based integer indices in the path."
   (let ((i 0) (end (length string)))
     (labels ((bad (reason)
                (fail "Invalid JSON at character ~D: ~A" i reason))
@@ -91,7 +91,7 @@ Array elements are represented by :ARRAY in the path."
                                           (floating-point-underflow () 0d0))))))
                      (if negative (- n) n))))
              (container (depth objectp path)
-               (let ((close (if objectp #\} #\])) (result (when objectp (obj))))
+               (let ((close (if objectp #\} #\])) (result (when objectp (obj))) (index 0))
                  (take) (space*)
                  (unless (accept close)
                    (loop
@@ -101,7 +101,7 @@ Array elements are represented by :ARRAY in the path."
                              (bad "duplicate object key"))
                            (space*) (expect #\:)
                            (setf (gethash key result) (value depth (cons key path))))
-                         (push (value depth (cons :array path)) result))
+                         (push (value depth (prog1 (cons index path) (incf index))) result))
                      (space*)
                      (when (accept close) (return))
                      (expect #\,) (space*)))

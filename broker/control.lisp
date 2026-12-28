@@ -28,13 +28,6 @@
     (setf (gethash authorization (registry-operations registry)) operation)
     (obj "authorization" authorization)))
 
-(defun check-record (record)
-  (let* ((definition (parse-definition (getv record "definition")))
-         (expected (profile-metadata (getv record "name") definition
-                                     (getv record "origin") (getv record "account")
-                                     (getv record "ca"))))
-    (check-fields record (bind-secret expected (getv record "secret")))
-    definition))
 
 (defun check-operation (registry operation)
   (unless (and (not (operation-cancelled operation))
