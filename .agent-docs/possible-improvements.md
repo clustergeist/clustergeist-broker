@@ -4,7 +4,7 @@
 
 Keep credential injection, password login and session-token reauthentication. The operator supplies stored credentials and handles credential rotation; the agent does not supply the username or password for broker authentication. The username is public, so its existing plaintext profile metadata is acceptable. Keep timed unlocks and session management for unattended work.
 
-Replace the custom agent-facing protocol with HTTP. The existing Unix socket and peer-UID authorization are the baseline; whether to use TCP/IP instead remains open. Keep HTTPS to the upstream service. Prefer established HTTP implementations where they meet the transport and security requirements.
+Replace the custom agent-facing protocol with HTTP over the existing Unix socket. Retain peer-UID authorization and HTTPS to the upstream service. Prefer established HTTP implementations where they meet the transport and security requirements.
 
 Make response filtering client-author-configured. Authors are responsible for identifying sensitive fields, headers, endpoints and body formats. Remove broad secret-name and header-name heuristics rather than treating them as an inventory of secrets.
 
@@ -24,7 +24,6 @@ A minimal selector design could express a top-level authentication `token` and `
 ## Open decisions
 
 - Exact selector syntax and how authors identify responses that require JSON, including whether per-endpoint policy is required.
-- Agent-facing transport and authorization: retain Unix sockets and peer UID checks, or use TCP/IP with an appropriate replacement authorization boundary.
 - HTTP library and integration approach, profile selection, broker error representation, and filtered-response signal.
 - Migration and compatibility details for existing definitions and protocol consumers.
 
