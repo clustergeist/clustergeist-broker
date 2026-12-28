@@ -6,7 +6,7 @@ To set up a host, start with “Install the service”. If your operator already
 
 * API compatibility
 
-Choose a [[file:DEFINITIONS.md][version 1 profile definition]] for the API you run. This JSON file describes how to authenticate and which response data to withhold. Check it against your API version, especially after changes to login routes, token issuance or response fields.
+Choose a [[file:DEFINITIONS.md][version 2 profile definition]] for the API you run. This JSON file describes how to authenticate and which response data to withhold. Check it against your API version, especially after changes to login routes, token issuance or response fields.
 
 - ~static~: supply a token at enrollment. For a JWT, you can enable local expiry based on the unverified ~exp~ claim. The server authenticates the token.
 - ~password-login~: supply a password for a JSON login that returns a JWT. The broker logs in at unlock and again on the next request after expiry or an API 401. A 403 does not trigger renewal. The broker never replays the request.

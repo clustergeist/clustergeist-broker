@@ -11,7 +11,7 @@
 
 Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
 
-Before upgrading from ~response.denyPaths~, review each route and identify the fields to remove. Replace the old list with ~paths~ on the corresponding [[file:DEFINITIONS.md][shape and drop rules]]. For password login, include a drop for ~tokenField~ on the login route. Lock and remove affected profiles before upgrading, then enroll them with the reviewed definitions. Old definitions with ~denyPaths~ or missing login coverage fail validation.
+Version 1 definitions are rejected. Before upgrading, prepare version 2 definitions and review response coverage, exact field paths and headers against the API version. Replace older shape, predicate and path-scoped drop rules with the current [[file:DEFINITIONS.md][response policy]]. Explicitly list sensitive response headers in ~dropHeaders~. For password login, cover the login route and include the top-level ~tokenField~ selector. Keep a trusted copy of each credential or arrange for a replacement. Lock and remove version 1 profiles before upgrading, then enroll them again with reviewed version 2 definitions.
 
 Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
 
@@ -26,7 +26,7 @@ Expect every profile to be locked. Check the installed binaries, unit and packag
 
 * Replace a definition
 
-Compare the new definition with the enrolled policy, including exceptions to drop rules. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
+Compare the new definition with the enrolled policy, including covered paths, dropped fields and headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
 
 * Removal
 

@@ -81,14 +81,16 @@
     (loop for rule across (definition-inject definition) for parts in (definition-templates definition)
           do (format tty "Inject ~A (~A)~%" (getv rule "header")
                      (if (member :secret parts) "secret" "account only")))
-    (let ((filter (definition-filter definition)))
-      (format tty "Filter: ~A~%"
-              (if filter (format nil "~D shape, ~D drop rules; require JSON: ~A"
-                                 (length (getv filter "shapes")) (length (getv filter "drop"))
-                                 (encode-json (getv filter "requireJson"))) "none"))
-      (dolist (kind '("shapes" "drop"))
-        (loop for rule across (or (getv filter kind) #()) when (getv rule "paths")
-              do (format tty "  ~A: ~A~%" kind (encode-json rule)))))
+      (let ((filter (definition-filter definition))
+            (headers (definition-drop-headers definition)))
+        (format tty "Drop headers: ~A~%"
+                (if headers (encode-json (coerce headers 'vector)) "none"))
+        (format tty "Filter: ~A~%"
+                (if filter (format nil "~D drop path~:P; require JSON: ~A"
+                                   (length (getv filter "drop"))
+                                   (encode-json (getv filter "requireJson"))) "none"))
+        (loop for path across (or (getv filter "drop") #())
+              do (format tty "  drop: ~A~%" (encode-json path))))
     (finish-output tty)))
 
 (defun enroll-profile (name definition-path)

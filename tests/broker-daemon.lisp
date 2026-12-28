@@ -8,13 +8,13 @@
   (format nil "synthetic-~A-~A" name (sb-posix:getpid)))
 
 (defun fixture-definition (drop)
-  (let ((data (obj "version" 1 "label" "fixture"
+  (let ((data (obj "version" 2 "label" "fixture"
                    "credential" (obj "kind" "static" "expiry" "none")
                    "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
-                                    (obj "header" "X-Actor" "value" "{account}")))))
-    (when drop
-      (setf (gethash "response" data)
-            (obj "filter" (obj "requireJson" :false "drop" (vector drop)))))
+                                     (obj "header" "X-Actor" "value" "{account}"))
+                   "response" (obj "dropHeaders" #("Authorization" "Set-Cookie" "X-Grant" "X-Actor")
+                                   "filter" (obj "requireJson" #("/issue" "/broken" "/malformed")
+                                                 "drop" (if drop (vector drop) #()))))))
     (parse-definition (encode-json data))))
 
 (defun fixture-prepare (control name)
@@ -113,7 +113,7 @@
   (assert (equal "filter_failed" (expect-rejection (request socket "test" "GET" "/broken"))))
   (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
     (assert (equal "filter_failed"
-                   (expect-rejection (request socket "test" "POST" "/" :body (utf8 body)))))))
+                   (expect-rejection (request socket "test" "POST" "/malformed" :body (utf8 body)))))))
 (defun verify-concurrency (fixture other socket control)
   ;; Hold six writes upstream, filling that origin's capacity without relying on sleeps.
   (let ((pending nil))
@@ -163,10 +163,8 @@
        (setf stale (fixture-prepare control "restart"))
        (expect-rejection (call-socket socket (obj "command" "status") nil))
        (expect-rejection (request socket "test" "GET" "/"))
-       (let ((paths (vector (obj "equals" "/issue"))))
-         (fixture-unlock control fixture "test" :drop (obj "paths" paths "names" #("owner")))
-         (fixture-unlock control other "second" :seconds :null
-                         :drop (obj "paths" paths "names" #("token") "parents" #("result"))))
+      (fixture-unlock control fixture "test" :drop #("owner"))
+      (fixture-unlock control other "second" :seconds :null :drop #("result" "token"))
        (let* ((status (call-socket control (obj "command" "status") nil))
               (profiles (getv status "profiles")))
          (assert (= 2 (length profiles)))

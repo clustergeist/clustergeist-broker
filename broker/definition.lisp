@@ -1,7 +1,7 @@
 (in-package #:clustergeist-broker)
 
 (defconstant +definition-limit+ 16384)
-(defstruct definition text label credential kind inject header-keys templates filter)
+(defstruct definition text label credential kind inject header-keys templates filter drop-headers)
 
 (defun definition-digest (definition)
   (with-input-from-string (input (definition-text definition)) (sha256-input input)))
@@ -68,28 +68,28 @@
     (require-definition (some (lambda (parts) (member :secret parts)) templates))
     (values (nreverse keys) (nreverse templates))))
 
-(defun validate-filter-paths (rules)
-  (definition-array rules 1 32)
-  (loop for rule across rules do
-    (definition-fields rule "equals" "suffix" "contains")
-    (require-definition (= 1 (hash-table-count rule)))
-    (let ((path (or (getv rule "equals") (getv rule "suffix") (getv rule "contains"))))
-      (require-definition (definition-string-p path 512))
-      (when (getv rule "suffix") (require-definition (plusp (length (string-right-trim "/" path)))))))
-  (filter-check-distinct rules))
+(defun json-required-p (filter target)
+  (let ((required (getv filter "requireJson")))
+    (or (eq required t)
+        (and (filter-array-p required)
+             (let ((path (string-right-trim "/" (inspection-path target))))
+               (some (lambda (candidate)
+                       (equal path (string-right-trim "/" (inspection-path candidate))))
+                     required))))))
 
 (defun validate-login-filter (credential filter)
-  ;; A client can submit a separate request to the login endpoint. Require
-  ;; coverage even without a trailing slash and regardless of the token value.
-  (let ((path (string-right-trim "/" (inspection-path (getv credential "path"))))
-        (name (field-name (getv credential "tokenField"))))
-    (require-definition
-     (some (lambda (rule)
-             (and (rule-applies-p rule path)
-                  (filter-name-matches-p rule name)
-                  (loop for key being the hash-keys of rule
-                        always (member key '("paths" "names" "nameContains") :test #'equal))))
-           (getv filter "drop")))))
+  (require-definition
+   (and filter (json-required-p filter (getv credential "path"))
+        (some (lambda (path)
+                (and (= (length path) 1)
+                     (equal (aref path 0) (getv credential "tokenField"))))
+              (getv filter "drop")))))
+
+(defun validate-drop-headers (headers)
+  (definition-array headers 0 128)
+  (loop for name across headers do
+    (require-definition (and (http-token-p name) (<= (length name) 128))))
+  (map 'list #'string-downcase headers))
 
 (defun parse-definition (text)
   (unless (stringp text) (fail "invalid-definition"))
@@ -98,11 +98,13 @@
                  (error () (fail "invalid-definition"))))
          (label (getv data "label")) (credential (getv data "credential"))
          (inject (getv data "inject")) (response (or (getv data "response") (obj)))
-         (filter (getv response "filter")))
+         (filter (getv response "filter"))
+         (drop-headers (or (getv response "dropHeaders") #())))
     (definition-fields data "version" "label" "credential" "inject" "response")
-    (require-definition (and (eql 1 (getv data "version")) (definition-string-p label 64)))
-    (definition-fields response "filter")
+    (require-definition (and (eql 2 (getv data "version")) (definition-string-p label 64)))
+    (definition-fields response "filter" "dropHeaders")
     (when filter (validate-filter filter))
+    (setf drop-headers (validate-drop-headers drop-headers))
     (let ((canonical (encode-json data :canonical t))
           (kind (handler-case (validate-credential credential)
                   (broker-error () (fail "invalid-definition")))))
@@ -110,4 +112,5 @@
       (when (> (length (utf8 canonical)) +definition-limit+) (fail "definition-too-large"))
       (multiple-value-bind (keys templates) (compile-injections inject)
         (make-definition :text canonical :label label :credential credential :kind kind
-                         :inject inject :header-keys keys :templates templates :filter filter)))))
+                           :inject inject :header-keys keys :templates templates :filter filter
+                           :drop-headers drop-headers)))))

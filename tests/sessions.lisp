@@ -3,7 +3,7 @@
 (defun session-test-definition (kind)
   (parse-definition
    (if (equal kind "static")
-       "{\"version\":1,\"label\":\"test\",\"credential\":{\"kind\":\"static\",\"expiry\":\"none\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}"
+        "{\"version\":2,\"label\":\"test\",\"credential\":{\"kind\":\"static\",\"expiry\":\"none\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}"
       (encode-json (auth-spec nil)))))
 
 (defun session-test-record (name kind origin account secret)
