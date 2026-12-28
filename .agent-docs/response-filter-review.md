@@ -2,7 +2,7 @@
 
 Reviewed commit: `ba7d7d7` (Scope response field rules by path instead of withholding whole replies).
 
-This review checks the path-scoped shape and drop rules against the field-filter goal: apply the enrolled client definition to matching responses, preserve unrelated data and upstream status, and check known-secret echoes.
+This review checks the path-scoped shape and drop rules against the field-filter goal: apply the enrolled client definition to matching responses and preserve unrelated data and upstream status.
 
 Verification used direct `check-request` and `filter-response` probes in the loaded broker. Findings 1 and 2 also need an HTTPS daemon fixture with a normalizing upstream and an octet-stream response before they can be called end-to-end verified.
 
@@ -38,17 +38,13 @@ The same bypass skips global shapes. A global shape for `rows` expecting `record
 
 Disposition: accepted. Do not let an upstream-selected content type suppress configured field rules. Detect or parse JSON when rules exist, while retaining strict failure for declared JSON or explicit `requireJson`.
 
-## 3. Escaped credential echoes on octet-stream JSON (Medium, clarification)
+## 3. Escaped credential echoes on octet-stream JSON (withdrawn)
 
-With stored secret `held-secret` and body `{"x":"held\u002dsecret"}` labelled `application/octet-stream`, `filter-response` returned the body unchanged with `filtered NIL`.
+The broker should not use credential values for response inspection. Credential values held in memory are for outbound injection only. Field filters are defined by the enrolled schema: match configured names, ancestry and shapes, then remove matching fields regardless of their values.
 
-Simple explanation: a JSON reader turns `\u002d` back into `-`, so the client receives `held-secret`. The broker's raw byte search misses that spelling (`broker/operations.lisp:102-103`), and because the body is labelled octet-stream it skips JSON parsing and the decoded echo check (`broker/operations.lisp:104-109`).
+This finding assumed the broker should compare response values with known credentials to detect escaped echoes. That premise is rejected. There is no requirement to parse JSON labelled octet-stream for credential matching, and no per-spelling matching will be added. Finding 2 remains relevant because configured field rules must still apply regardless of content type.
 
-Field drop rules are structural: a matching `names`, `nameContains`, parent or ancestor selector removes the whole field regardless of its value. When a field is selected for removal, the broker does not need to look at the credential's spelling. `check-json-echoes` is a separate backstop for a known credential appearing in a parsed JSON value anywhere in the response, including under a field the client did not configure, and compares decoded values rather than trying escape variants. The raw byte search at `broker/operations.lisp:102-103` is only the fallback for non-JSON bodies.
-
-A client drop rule for that field does not help while Finding 2 remains because the octet-stream body is not parsed at all. Once Finding 2 parses JSON when rules exist, matching field rules remove fields and `check-json-echoes` still rejects a parsed response that contains a known credential elsewhere. `check-json-echoes` runs before drops, so a known credential in a parsed response is rejected as `unsafe_response`, not merely blanked, as documented in `PROTOCOL.md`. Profiles with no response rules remain exposed to the automatic-echo gap if JSON detection stays content-type dependent.
-
-Disposition: no separate fix required beyond Finding 2 for profiles with response rules. Do not add per-spelling echo variants. Record unfiltered octet-stream JSON as a known limitation if detection stays content-type dependent.
+Existing code has `response-secrets`, `reject-echo` and `check-json-echoes` in `broker/operations.lisp`, which inspect response bytes and parsed JSON for credential values. That conflicts with the design above and requires a separate removal decision outside this field-filter review.
 
 ## 4. Scoped non-JSON responses lose upstream status (Medium, accepted limitation)
 
