@@ -26,24 +26,48 @@
              (and (eq part :null) (< index (1- (length path)))))))))
   filter)
 
-(defun filter-document (document filter)
-  "Remove fields addressed by FILTER. Return true if changed."
-  (let ((changed nil))
-    (labels ((walk (node path index)
-               (let ((part (aref path index))
-                     (last (= index (1- (length path)))))
-                 (cond ((eq part :null)
-                        (cond ((hash-table-p node)
-                               (maphash (lambda (key value)
-                                          (declare (ignore key))
-                                          (walk value path (1+ index))) node))
-                              ((filter-array-p node)
-                               (loop for value across node do (walk value path (1+ index))))))
-                       ((hash-table-p node)
-                        (multiple-value-bind (value present) (gethash part node)
-                          (when present
-                            (if last
-                                (progn (remhash part node) (setf changed t))
-                                (walk value path (1+ index))))))))))
-      (loop for path across (getv filter "drop") do (walk document path 0)))
-    changed))
+(defun filter-json (source filter &key (limit +wire-body-limit+))
+  "Redact selected JSON values without changing the surrounding source."
+  (let ((spans nil)
+        (marker "\"[REDACTED BY CLUSTERGEIST BROKER]\"")
+        (count 0))
+    (labels ((matches-prefix-p (selector path)
+               (and (<= (length selector) (length path))
+                    (loop for part across selector for actual in path
+                          always (or (eq part :null) (equal part actual)))))
+             (octets (start end)
+               (loop for i from start below end
+                     for code = (char-code (char source i))
+                     sum (cond ((< code #x80) 1) ((< code #x800) 2)
+                               ((< code #x10000) 3) (t 4)))))
+      (decode-json source :reject-duplicates t :preserve-numbers t
+                   :value-callback
+                   (lambda (path start end)
+                     (let ((selected nil) (covered nil))
+                       (loop for selector across (getv filter "drop")
+                             when (matches-prefix-p selector path) do
+                               (if (= (length selector) (length path))
+                                   (setf selected t)
+                                   (setf covered t)))
+                       (when (and selected (not covered))
+                         ;; Each surviving span adds one marker, irrespective of
+                         ;; the source and all other selectors.
+                         (incf count)
+                         (when (> (* count (length marker)) limit)
+                           (fail "filter_failed"))
+                         (push (cons start end) spans)))))
+      (if (null spans)
+          (values source nil)
+          (let ((size (octets 0 (length source))))
+            (dolist (span spans)
+              (incf size (- (length marker) (octets (car span) (cdr span)))))
+            (when (> size limit) (fail "filter_failed"))
+            (values
+             (with-output-to-string (out)
+               (let ((position 0))
+                 (dolist (span (sort spans #'< :key #'car))
+                   (write-string source out :start position :end (car span))
+                   (write-string marker out)
+                   (setf position (cdr span)))
+                 (write-string source out :start position)))
+             t))))))

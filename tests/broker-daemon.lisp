@@ -106,10 +106,10 @@
                (assert (equal (text body) expected-body))
                (assert (assoc "X-Unknown" headers :test #'string-equal))
                (assert (eq changed (null (assoc "Digest" headers :test #'string-equal))))))))
-    (check other "second" "/issue" 200 "{\"result\":{\"id\":7},\"owner\":\"sam\"}" t)
-    (check other "second" "/issue?status=403" 403 "{\"result\":{\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/issue" 200 "{\"result\":{\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/issue?status=403" 403 "{\"result\":{\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"id\":7},\"owner\":\"sam\"}" t)
     (check other "second" "/document" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"sam\"}" nil)
-    (check fixture "test" "/issue" 200 "{\"result\":{\"token\":\"new\",\"id\":7}}" t))
+    (check fixture "test" "/issue" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}" t))
   (assert (equal "filter_failed" (expect-rejection (request socket "test" "GET" "/broken"))))
   (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
     (assert (equal "filter_failed"

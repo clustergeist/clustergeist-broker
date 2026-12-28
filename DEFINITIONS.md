@@ -5,8 +5,8 @@ operator, review the login destination, injection headers, credential issuance
 paths and body rules before [enrollment](DEPLOYMENT.org). The definition is
 public configuration. Supply the actual account and credential at the prompt.
 
-For example, send an opaque token in a header and remove two exact JSON fields
-from covered responses:
+For example, send an opaque token in a header and redact values at two exact
+JSON field paths in covered responses:
 
 ```json
 {
@@ -109,18 +109,23 @@ other or additional parameters cause `filter_failed`. Empty bodies skip this
 check.
 
 `drop` is an array of up to 128 paths, each with 1–32 components. Each path
-contains exact, case-sensitive JSON object keys from the root to the field to
-remove. String components may contain up to 128 UTF-8 bytes. A `null` component
-visits each value of one object or array; it cannot be final. Missing paths and
-mismatched container types are ignored.
+contains exact, case-sensitive JSON object keys from the root to the field whose
+value is redacted. String components may contain up to 128 UTF-8 bytes. A `null`
+component visits each value of one object or array; it cannot be final. Missing
+paths and mismatched container types are ignored.
 
-For example, `["config", "bmcsetup", null, "password"]` removes `password`
-from each record under `config.bmcsetup`, and `["token"]` removes a top-level
-`token`. These illustrate Luna 2 fields, not a complete Luna secret inventory.
+Each matched field is retained with its entire value replaced by the JSON string
+`"[REDACTED BY CLUSTERGEIST BROKER]"`, regardless of its original type. The
+marker could also occur in upstream data, so use the `filtered` flag to detect
+broker filtering. All body bytes outside replaced values are preserved.
+
+For example, `["config", "bmcsetup", null, "password"]` redacts the `password`
+value in each record under `config.bmcsetup`, and `["token"]` redacts a top-level
+`token` value. These illustrate Luna 2 fields, not a complete Luna secret inventory.
 For example, Luna's TPM endpoint also returns a token, and debug errors can
 include a password in a `message` field. Review all reachable endpoints and
 response formats before using a policy.
 
 The broker does not compare response values with credentials. A true `filtered`
-flag means a configured header or field was removed. Treat the reply as partial.
-A false flag does not guarantee that the response contains no secrets.
+flag means a configured header was removed or a field value was redacted. Treat
+the reply as partial. A false flag does not guarantee that it contains no secrets.

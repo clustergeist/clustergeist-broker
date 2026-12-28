@@ -46,12 +46,13 @@
                     (and (string-equal (car header) "Content-Encoding")
                          (not (string-equal (cdr header) "identity")))) headers)
         (fail "filter_failed"))
-      (let ((json (handler-case (decode-json (text body) :reject-duplicates t :preserve-numbers t)
-                    (error () (fail "filter_failed")))))
-        (when (filter-document json filter)
-          (setf body (utf8 (encode-json json)) filtered t
-                out (remove-if (lambda (header)
-                                 (member (car header) '("Content-Length" "Digest" "Content-Digest"
-                                                        "Repr-Digest" "Content-MD5" "ETag" "Last-Modified") :test #'string-equal))
-                               out)))))
+    (multiple-value-bind (redacted changed)
+        (handler-case (filter-json (text body) filter)
+          (error () (fail "filter_failed")))
+      (when changed
+        (setf body (utf8 redacted) filtered t
+              out (remove-if (lambda (header)
+                               (member (car header) '("Content-Length" "Digest" "Content-Digest"
+                                                      "Repr-Digest" "Content-MD5" "ETag" "Last-Modified") :test #'string-equal))
+                             out)))))
     (values out body filtered)))

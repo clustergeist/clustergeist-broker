@@ -43,7 +43,7 @@ An upstream HTTP response, including a denial, has an integer status, an ordered
 {"status":403,"headers":[["Content-Type","application/json"]],"filtered":false}
 ```
 
-Read the response body using B. Expect `filtered: true` if the broker withheld headers or dropped JSON fields. Dropping a field entails re-encoding the body while preserving numeric lexemes, and removing `Content-Length`, `Digest`, `Content-Digest`, `Repr-Digest`, `Content-MD5`, `ETag` and `Last-Modified`. Treat a filtered response as incomplete. Do not use a partial document to replace the original.
+Read the response body using B. Expect `filtered: true` if the broker withheld headers or redacted JSON values. A matched field retains its name and its value becomes the JSON string `"[REDACTED BY CLUSTERGEIST BROKER]"`, regardless of the original type. Bytes outside the replaced values are preserved. The marker can also appear in upstream data, so use `filtered` to detect broker filtering. When values are redacted, the broker removes `Content-Length`, `Digest`, `Content-Digest`, `Repr-Digest`, `Content-MD5`, `ETag` and `Last-Modified`. Treat a filtered response as incomplete. Do not use a partial document to replace the original.
 
 The enrolled field rules apply at every HTTP status. A path match alone does not set `filtered`. A false flag makes no guarantee that the data is safe. The broker compares fields only with configured names and structure, not with credential values.
 

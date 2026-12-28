@@ -26,7 +26,7 @@ Expect every profile to be locked. Check the installed binaries, unit and packag
 
 * Replace a definition
 
-Compare the new definition with the enrolled policy, including covered paths, dropped fields and headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
+Compare the new definition with the enrolled policy, including covered paths, redacted field values and dropped headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
 
 * Removal
 

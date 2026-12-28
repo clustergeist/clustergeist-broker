@@ -103,10 +103,10 @@
                             ("ETag" . "old") ("Last-Modified" . "old")))
           (assert changed)
           (assert (equal headers '(("X_Secret" . "kept"))))
-          (assert (equal (text reply) "{\"owner\":\"sam\"}")))
+          (assert (equal (text reply) "{\"result\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"owner\":\"sam\"}")))
         (assert (eq body (nth-value 1 (receive body nil "/other")))))
       (let ((body (utf8 "{\"result\":\"secret\",\"numbers\":[1.234567890123456789,1e-9000,-0,3E+308]}")))
-        (assert (equal "{\"numbers\":[1.234567890123456789,1e-9000,-0,3E+308]}"
+        (assert (equal "{\"result\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"numbers\":[1.234567890123456789,1e-9000,-0,3E+308]}"
                        (text (nth-value 1 (receive body))))))
       (assert (handler-case (progn (encode-json (%make-json-number "1, true")) nil)
                 (broker-error () t)))
@@ -126,5 +126,5 @@
                                                              ("Content-Type" . "application/json")))))
       (dolist (body (list (utf8 "") (utf8 "123") (utf8 "[]")))
         (assert (eq body (nth-value 1 (receive body)))))
-      (assert (equal "{}" (text (nth-value 1 (receive (utf8 "{\"result\":1}") nil "/LOGIN/?x=1")))))
+      (assert (equal "{\"result\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}" (text (nth-value 1 (receive (utf8 "{\"result\":1}") nil "/LOGIN/?x=1")))))
       t)))
