@@ -43,7 +43,7 @@ For a JSON request, reference an operator-provisioned secret by name without sen
 {"profile":"lab","method":"POST","target":"/v1/items","headers":[["Content-Type","application/json"]],"bodySecrets":[{"pointer":"/bmc/password","secret":"rack17-bmc"}]}
 ```
 
-The body must contain `null` at `/bmc/password`. The broker replaces that value with the secret encoded as a JSON string. Other body bytes are preserved. Provide a nonempty array of references with exact RFC 6901 pointers. Each must name an existing `null` value; the root, duplicate and overlapping destinations are rejected. JSON must be UTF-8 with unique object keys. Use a single JSON content type and omit incompatible content encodings and body digests.
+The body must contain `null` at `/bmc/password`. The broker replaces that value with the secret encoded as a JSON string. Other body bytes are preserved. Provide an array of 1 to 64 references with exact RFC 6901 pointers of at most 2,048 characters each. Each must name an existing `null` value; the root, duplicate and overlapping destinations are rejected. JSON must be UTF-8 with unique object keys. Use a single `Content-Type` header with a JSON media type and omit incompatible content encodings and body digests.
 
 All clients of an unlocked profile can use its named body secrets. The upstream service can echo a secret, retain it for later reads or forward it to a destination. Response filtering applies only as configured; it is not a guarantee against disclosure. Choose references and operations accordingly.
 

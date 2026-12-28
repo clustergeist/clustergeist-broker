@@ -229,6 +229,12 @@
       (control-command registry (obj "command" "unlock" "record" record "seconds" 60 "authorization" authorization)))
     (assert (= logins 1))
     (setf (session-expiry (active-session registry "lab")) 0)
+    (setf (gethash "headers" message) #(#("Content_Type" "application/json")))
+    (assert (equal "conflicting-header"
+                   (handler-case (progn (forward-request registry message (utf8 "{\"password\":null}")) nil)
+                     (broker-error (e) (broker-error-code e)))))
+    (assert (and (= logins 1) (zerop exchanges)))
+    (setf (gethash "headers" message) #(#("Content-Type" "application/json")))
     (assert (equal "invalid-request"
                    (handler-case (progn (forward-request registry message (utf8 "{\"password\":false}")) nil)
                      (broker-error (e) (broker-error-code e)))))

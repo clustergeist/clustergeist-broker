@@ -119,6 +119,13 @@
                      "clustergeist-brokerctl enrolled profile=~A" name)
     (format t "Added ~A (locked).~%" name)))
 
+(defun clear-secret (value)
+  (when (stringp value) (fill value #\Null)))
+
+(defun clear-body-secrets (secrets)
+  (when (hash-table-p secrets)
+    (maphash (lambda (key value) (declare (ignore key)) (clear-secret value)) secrets)))
+
 (defun unlock-profile (name seconds)
   ;; Prepare under the registry lock before prompting, so remove and prepare
   ;; cannot race. No registry lock is held across the terminal prompt.
@@ -137,11 +144,8 @@
                (check-fields metadata (stored-metadata name :verify t))
                 (check-record-binding record metadata)
                 (control-call (unlock-message record seconds authorization)))
-          (when (stringp secret) (fill secret #\Null))
-          (let ((secrets (getv record "bodySecrets")))
-            (when (hash-table-p secrets)
-              (maphash (lambda (key value) (declare (ignore key))
-                         (when (stringp value) (fill value #\Null))) secrets)))))))
+          (clear-secret secret)
+          (clear-body-secrets (getv record "bodySecrets"))))))
   (format t "Unlocked ~A.~%" name))
 
 (defun show-status (profiles)
@@ -160,6 +164,16 @@
     (when (find-if-not (lambda (active) (member (getv active "name") names :test #'equal)) profiles)
       (fail "registry-mismatch"))))
 
+(defun update-body-secret (secrets name operation value)
+  (multiple-value-bind (old present) (gethash name secrets)
+    (when (and (eq operation :add) present) (fail "duplicate-secret"))
+    (when (and (member operation '(:replace :remove)) (not present))
+      (fail "unknown-secret"))
+    (if (eq operation :remove)
+        (remhash name secrets)
+        (setf (gethash name secrets) (funcall value)))
+    (clear-secret old)))
+
 (defun edit-body-secrets (profile operation &optional name)
   (check-name profile)
   (when name (check-name name))
@@ -169,7 +183,10 @@
      (with-open-stream (tty (open-operator-tty))
        (show-target tty metadata)
        (write-line "Decrypt the current record with its existing passphrase." tty)
-       (let* ((record (run-age tty (list "-d" (captured-record-path file-fd))))
+       (let* ((record (with-open-stream (ciphertext
+                                          (sb-sys:make-fd-stream (sb-posix:dup file-fd)
+                                                                 :input t :element-type '(unsigned-byte 8)))
+                        (run-age tty (list "-d") nil ciphertext)))
               (credential (getv record "secret"))
               (secrets (or (getv record "bodySecrets") (make-hash-table :test 'equal))))
          (unwind-protect
@@ -178,14 +195,8 @@
                 (if (eq operation :list)
                     (format t "~{~A~%~}" (sort (loop for key being the hash-keys of secrets collect key) #'string<))
                     (progn
-                      (multiple-value-bind (old present) (gethash name secrets)
-                        (declare (ignore old))
-                        (when (and (eq operation :add) present) (fail "duplicate-secret"))
-                        (when (and (member operation '(:replace :remove)) (not present))
-                          (fail "unknown-secret")))
-                      (if (eq operation :remove)
-                          (remhash name secrets)
-                          (setf (gethash name secrets) (prompt-line tty "Body secret: " :secret t)))
+                      (update-body-secret secrets name operation
+                                          (lambda () (prompt-line tty "Body secret: " :secret t)))
                       (setf (gethash "version" record) 1 (gethash "bodySecrets" record) secrets)
                       (check-record-binding record metadata)
                       (write-line "Choose a new encryption passphrase for the updated record." tty)
@@ -193,10 +204,8 @@
                       (publish-record-update profile metadata directory-fd file-fd record
                                              (lambda (data path) (encrypt-profile tty data path)))
                       (format t "Updated ~A (locked).~%" profile))))
-           (when (stringp credential) (fill credential #\Null))
-           (when (hash-table-p secrets)
-             (maphash (lambda (key value) (declare (ignore key))
-                        (when (stringp value) (fill value #\Null))) secrets))))))))
+          (clear-secret credential)
+          (clear-body-secrets secrets)))))))
 
 (defun run-console (args)
   (let ((command (first args)) (name (second args)))

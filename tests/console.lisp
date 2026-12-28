@@ -61,10 +61,27 @@
       (remhash "unexpected" record)
       (remhash "version" record) (rejected))))
 
+(defun test-body-secret-cleanup ()
+  (dolist (operation '(:replace :remove))
+    (let* ((old (copy-seq "old-secret"))
+           (new (copy-seq "new-secret"))
+           (secrets (obj "name" old)))
+      (handler-case
+          (unwind-protect
+               (progn
+                 (update-body-secret secrets "name" operation (lambda () new))
+                 (error "simulated publication failure"))
+            (clear-body-secrets secrets))
+        (error ()))
+      (assert (every (lambda (char) (char= char #\Null)) old))
+      (when (eq operation :replace)
+        (assert (every (lambda (char) (char= char #\Null)) new))))))
+
 (defun test-console ()
   (test-enrollment-bounds)
   (test-show-target)
   (test-body-secret-record)
+  (test-body-secret-cleanup)
   (flet ((rejected (function)
            (assert (handler-case (progn (funcall function) nil) (broker-error () t))))
          (fixture (path)

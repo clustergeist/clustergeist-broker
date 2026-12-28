@@ -204,7 +204,7 @@
 
 ;; SBCL spawns a new process group. Give age the foreground while it prompts
 ;; on /dev/tty. Plaintext crosses only the child's stdin or stdout pipe.
-(defun run-age (tty arguments &optional plaintext)
+(defun run-age (tty arguments &optional plaintext ciphertext)
   (let* ((fd (sb-sys:fd-stream-fd tty)) (original (sb-posix:tcgetattr fd))
          (group (sb-posix:getpgrp)) (process nil))
     (unless (= group (tty-group fd)) (fail "foreground-tty-required"))
@@ -213,7 +213,7 @@
            (sb-sys:without-interrupts
              (setf process (sb-ext:run-program "/usr/bin/age" arguments :wait nil
                                                :environment nil :error tty
-                                               :input (when plaintext :stream)
+                                               :input (if plaintext :stream ciphertext)
                                                :output (unless plaintext :stream)))
              (unless (zerop (set-tty-group fd (sb-ext:process-pid process)))
                (fail "tty-transfer-failed"))
@@ -302,10 +302,6 @@
            (funcall function metadata directory-fd file-fd))
       (when file-fd (sb-posix:close file-fd))
       (when directory-fd (sb-posix:close directory-fd)))))
-
-(defun captured-record-path (fd)
-  ;; age runs as the same user and opens the captured parent descriptor via procfs.
-  (format nil "/proc/~D/fd/~D" (sb-posix:getpid) fd))
 
 (defun publish-record-update (name metadata directory-fd file-fd record encrypt
                               &optional (control #'control-call))

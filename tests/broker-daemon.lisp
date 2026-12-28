@@ -76,6 +76,11 @@
                                               :headers headers :body body
                                               :body-secrets '(("/bmc/password" . "missing"))))))
     (assert (= before (length (fixture:history fixture))))
+    (assert (equal "conflicting-header"
+                   (expect-rejection (request socket "secret" "POST" "/secret-echo"
+                                              :headers '(("Content_Type" . "application/json")) :body body
+                                              :body-secrets '(("/bmc/password" . "bmc"))))))
+    (assert (= before (length (fixture:history fixture))))
     (multiple-value-bind (status fields bytes filtered)
         (request socket "secret" "POST" "/secret-echo" :headers headers :body body
                  :body-secrets '(("/bmc/password" . "bmc")))
@@ -84,6 +89,8 @@
       (assert filtered)
       (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}, \"x\": 1 }")))
     (let ((wire (first (fixture:history fixture))))
+      (assert (equal "application/json" (cdr (assoc "Content-Type" (fixture:wire-headers wire)
+                                                   :test #'string-equal))))
       (assert (equal (text (fixture:wire-body wire))
                      "{ \"bmc\": {\"password\":\"synthetic-password\"}, \"x\": 1 }")))
     ;; A different response policy leaves an echo visible to the caller.

@@ -76,6 +76,17 @@
                        (vector (obj "pointer" "/x/0" "secret" "unknown"))))
       (assert (handler-case (progn (inject-body-secrets (utf8 source) bad secrets) nil)
                 (broker-error (e) (equal "invalid-request" (broker-error-code e))))))
+    ;; Numeric object keys are literal, while array indices are canonical.
+    (assert (equal "{\"00\":\"a\\n\\\"雪\",\"array\":[\"a\\n\\\"雪\"]}"
+                   (text (inject-body-secrets (utf8 "{\"00\":null,\"array\":[null]}")
+                                              (vector (funcall ref "/00") (funcall ref "/array/0")) secrets))))
+    ;; Even after the last reference matches, the complete document is validated.
+    (dolist (bad '("[null,]" "{\"x\":null,\"y\":1,\"y\":2}"))
+      (assert (handler-case
+                  (progn (inject-body-secrets (utf8 bad)
+                                              (vector (funcall ref (if (char= (char bad 0) #\[) "/0" "/x")))
+                                              secrets) nil)
+                (broker-error (e) (equal "invalid-request" (broker-error-code e))))))
     (assert (handler-case
                 (progn (inject-body-secrets (utf8 "{\"x\":null,\"\\u0078\":null}")
                                             (vector (funcall ref "/x")) secrets) nil)
@@ -84,10 +95,11 @@
 (defun test-body-secret-headers ()
   (let ((definition (make-definition :header-keys '("authorization"))))
     (dolist (headers '((("Content-Type" . "application/json"))
-                       (("Content_Type" . "application/vnd.example+json; charset=UTF-8")
+                       (("cOnTeNt-TyPe" . "application/vnd.example+json; charset=UTF-8")
                         ("Content-Encoding" . "identity"))))
       (check-injection-headers headers definition))
     (dolist (headers '(nil
+                       (("Content_Type" . "application/json"))
                        (("Content-Type" . "text/plain"))
                        (("Content-Type" . "application/json; charset=latin-1"))
                        (("Content-Type" . "application/json") ("Content_Type" . "application/json"))

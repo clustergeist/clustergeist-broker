@@ -31,9 +31,14 @@ An unlocked profile permits its clients to reference any of its named body secre
 #+begin_src sh
 sudo clustergeist-brokerctl secret-add lab bmc
 sudo clustergeist-brokerctl secret-list lab
+sudo clustergeist-brokerctl unlock lab --duration 10m
+#+end_src
+
+To replace or remove a secret later:
+
+#+begin_src sh
 sudo clustergeist-brokerctl secret-replace lab bmc
 sudo clustergeist-brokerctl secret-remove lab bmc
-sudo clustergeist-brokerctl unlock lab
 #+end_src
 
 Enter values at the non-echoing terminal prompt. To list or edit, decrypt the current record with its existing age passphrase. Each edit prompts for a new encryption passphrase, which may be the same as the old one. A successful edit locks the profile and invalidates pending unlocks. Unlock it again with the new passphrase. A request already submitted cannot be recalled. If the broker reports ~record-durability-uncertain~, verify the installed record before unlocking.
