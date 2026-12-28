@@ -184,7 +184,7 @@
       (assert (= 401 (send)))
       (assert (session-headers (current)))
       (setf status 200 write-hook (constantly nil))
-      (deny "unsafe_response" #'send)
+      (assert (= 200 (send)))
       (setf write-hook (lambda () (unlock 60)))
       (deny "locked" #'send)
       (setf write-hook nil (session-expiry (current)) 0 login-hook (lambda () (fail "auth_failed")))

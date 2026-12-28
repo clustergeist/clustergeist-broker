@@ -1,36 +1,5 @@
 (in-package #:clustergeist-broker)
 
-;;; Responses are untrusted even on error. Inspect decoded strings as well as
-;;; bytes so JSON escapes, object keys and numeric coercion cannot hide echoes.
-(defun response-secrets (record definition headers token)
-  (let ((secrets (list (getv record "secret"))))
-    (when token (pushnew token secrets :test #'equal))
-    (loop for parts in (definition-templates definition) for header in headers
-          when (member :secret parts) do (pushnew (cdr header) secrets :test #'equal))
-    secrets))
-
-(defun secret-scalar (secret)
-  (cond ((string-equal secret "true") t)
-        ((string-equal secret "false") :false)
-        ((string-equal secret "null") :null)
-        ((every #'digit-char-p secret) (parse-integer secret))
-        ((every (lambda (c) (find c "0123456789.+-eE")) secret)
-         (ignore-errors (decode-json secret)))))
-
-(defun reject-echo (string secrets)
-  (when (some (lambda (secret) (search secret string)) secrets)
-    (fail "unsafe_response")))
-
-(defun check-json-echoes (document secrets)
-  (let ((scalars (remove nil (mapcar #'secret-scalar secrets))))
-    (labels ((check (value)
-               (typecase value
-                 (string (reject-echo value secrets))
-                 (hash-table (maphash (lambda (key item) (check key) (check item)) value))
-                 (vector (map nil #'check value))
-                 (t (when (member value scalars :test #'equalp) (fail "unsafe_response"))))))
-      (check document))))
-
 (defun private-header-p (header definition)
   (let ((name (field-name (car header))))
     (or (member (header-key (car header)) (definition-header-keys definition) :test #'equal)
@@ -92,21 +61,16 @@
                       (and login (equal (string-right-trim "/" path)
                                         (string-right-trim "/" (inspection-path login)))))))))))
 
-(defun filter-response (record definition auth-headers token target status headers body)
-  "Check every status, including error responses, before forwarding bytes."
-  (declare (ignore status))
-  (let* ((secrets (response-secrets record definition auth-headers token))
-         (out (remove-if (lambda (h) (private-header-p h definition)) headers))
-         (filtered (/= (length out) (length headers))))
-    (loop for (name . value) in headers do (reject-echo name secrets) (reject-echo value secrets))
+(defun filter-response (definition target headers body)
+  "Apply field and private-header rules before forwarding bytes."
+  (let* ((out (remove-if (lambda (h) (private-header-p h definition)) headers))
+        (filtered (/= (length out) (length headers))))
     (when (plusp (length body))
-      (when (some (lambda (secret) (search (utf8 secret) body)) secrets) (fail "unsafe_response"))
       (multiple-value-bind (rules scoped) (response-rules definition target)
         (when (or scoped (eq t (getv (definition-filter definition) "requireJson"))
                   (json-response-p headers body))
           (let ((json (handler-case (decode-json (text body) :reject-duplicates t)
                         (error () (fail "filter_failed")))))
-            (check-json-echoes json secrets)
             (when (and scoped (not (or (hash-table-p json) (filter-array-p json))))
               (fail "filter_failed"))
             (when (filter-document json rules)

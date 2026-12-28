@@ -93,10 +93,7 @@
     (assert (= 200 status))
     (assert (equal "ok" (text body)))
       (dolist (name '("Authorization" "Set-Cookie" "X-Grant" "X-Actor"))
-        (assert (not (assoc name headers :test #'string-equal)))))
-  (dolist (target '("/echo-error" "/echo-header"))
-    (let ((code (expect-rejection (request socket "test" "GET" target))))
-      (assert (equal code "unsafe_response")))))
+          (assert (not (assoc name headers :test #'string-equal))))))
 
 (defun verify-definition-policy (fixture other socket)
   (flet ((check (server profile target expected-status expected-body changed)

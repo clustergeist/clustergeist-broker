@@ -66,8 +66,7 @@
   (sb-ext:string-to-octets string :external-format :utf-8))
 
 (defun answer (fixture wire)
-  (let ((target (wire-target wire))
-        (auth (cdr (assoc "X-Grant" (wire-headers wire) :test #'string-equal))))
+  (let ((target (wire-target wire)))
     (cond ((string= target "/hold")
            (sb-thread:signal-semaphore (arrived fixture))
            (assert (sb-thread:wait-on-semaphore (release fixture) :timeout 10))
@@ -76,9 +75,6 @@
            (values "307 Temporary Redirect" (bytes "redirect") '("Location: /not-followed")))
           ((string= target "/denied")
            (values "403 Forbidden" (bytes "{\"new_field\": 3, \"detail\":\"denied\"}")))
-          ((string= target "/echo-error") (values "400 Bad Request" (bytes auth)))
-          ((string= target "/echo-header")
-           (values "200 OK" (bytes "ok") (list (format nil "X-Echo: ~A" auth))))
           ((string= target "/cookies")
            (values "200 OK" (bytes "ok") '("Set-Cookie: sid=fixture" "Authorization: dummy"
                                               "X-Grant: unused" "X-Actor: unused")))

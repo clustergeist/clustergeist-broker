@@ -89,14 +89,14 @@ the profile-wide rules. Review alternate routes and add shape checks for
 containers that must have a particular structure.
 
 Without `response.filter`, all JSON fields pass through, including fields named
-`token` or `password`. The mandatory echo checks cover known credentials, not
-arbitrary transformations or newly issued secrets. Add explicit drop rules.
+`token` or `password`. Filtering matches configured field names and structure
+without comparing response values with credentials. Add explicit drop rules.
 
 For a matching `paths` selector or the login route, nonempty bodies must be
 JSON objects or arrays. Elsewhere set `requireJson` to `true` to require JSON
 for every nonempty body, or `false` to allow other content. Always use a
 boolean in `filter`. Declared or detected JSON must parse strictly with unique
-object keys. Empty bodies need no parsing. Echo checks precede field removal.
+object keys. Empty bodies need no parsing.
 
 Use up to 128 rules total across the optional `shapes` and `drop` arrays.
 For example:

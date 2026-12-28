@@ -44,7 +44,7 @@ The broker should not use credential values for response inspection. Credential 
 
 This finding assumed the broker should compare response values with known credentials to detect escaped echoes. That premise is rejected. There is no requirement to parse JSON labelled octet-stream for credential matching, and no per-spelling matching will be added. Finding 2 remains relevant because configured field rules must still apply regardless of content type.
 
-Existing code has `response-secrets`, `reject-echo` and `check-json-echoes` in `broker/operations.lisp`, which inspect response bytes and parsed JSON for credential values. That conflicts with the design above and requires a separate removal decision outside this field-filter review.
+Removal: `response-secrets`, `secret-scalar`, `reject-echo`, `check-json-echoes` and all `unsafe_response` paths have been removed from `broker/operations.lisp`. `filter-response` now takes only `(definition target headers body)`, strips private headers by name and applies configured field rules without inspecting credential values. Brokers retain credentials only for outbound injection. Tests and public documentation were updated accordingly, and `unsafe_response` is no longer a protocol error.
 
 ## 4. Scoped non-JSON responses lose upstream status (Medium, accepted limitation)
 
@@ -66,5 +66,5 @@ Disposition: accepted known limitation. Non-JSON responses on a login or path-sc
 
 ## Limits
 
-- No broker files were changed by the review.
+- The review itself did not change broker files. A follow-up change removed credential-value response checking as recorded under finding 3.
 - Findings 1 and 2 were verified through direct broker functions, not through the full HTTPS daemon with a purpose-built normalizing or octet-stream upstream.

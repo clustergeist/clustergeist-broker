@@ -45,9 +45,9 @@ An upstream HTTP response, including a denial, has an integer status, an ordered
 
 Read the response body using B. Expect `filtered: true` if the broker withheld headers or dropped JSON fields. Dropping a field entails re-encoding the body and removing `Digest`, `Content-Digest`, `Repr-Digest` and `Content-MD5`. Treat a filtered response as incomplete. Do not use a partial document to replace the original.
 
-The enrolled field rules apply at every HTTP status. A path match alone does not set `filtered`. A false flag makes no guarantee that the data is safe. Even without a filter, the broker checks for direct echoes of the stored credential, acquired token and secret-bearing header values.
+The enrolled field rules apply at every HTTP status. A path match alone does not set `filtered`. A false flag makes no guarantee that the data is safe. The broker compares fields only with configured names and structure, not with credential values.
 
-Nonempty bodies on the login route or matching a path-scoped rule must be JSON objects or arrays. With `requireJson: true`, every other nonempty body must also be JSON. Declared or detected JSON must parse strictly with unique object keys. Other bodies receive raw echo checks. Empty bodies pass the body check.
+Nonempty bodies on the login route or matching a path-scoped rule must be JSON objects or arrays. With `requireJson: true`, every other nonempty body must also be JSON. Declared or detected JSON must parse strictly with unique object keys. Other bodies pass through unchanged. Empty bodies need no parsing.
 
 ## Failures
 
@@ -62,7 +62,6 @@ Treat unknown error codes as failures. A transport failure, timeout or missing r
 - `locked`: no current session, expired, or invalidated during the call. A write may already have reached the server.
 - `busy`: the broker has no free worker or the origin is at capacity. Queue saturation may instead close the connection.
 - `auth_failed`, `unavailable`: authentication rejected or temporarily unavailable. An API response with status 401 or 403 is a distinct HTTP result.
-- `unsafe_response`: direct credential echo, including in a field selected for removal.
 - `filter_failed`: failed inspection, including malformed JSON, duplicate keys or a failed shape check.
 - `invalid-request`, `invalid-origin`, `invalid-headers`, `conflicting-header`: check request fields and profile settings.
 - `transport-error`, `upstream-timeout`: upstream connection or transfer failed. The HTTPS transport allows 5 seconds to connect and 30 seconds total per exchange.
