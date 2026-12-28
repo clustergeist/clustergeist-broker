@@ -5,8 +5,8 @@ operator, review the login destination, injection headers, credential issuance
 paths and body rules before [enrollment](DEPLOYMENT.org). The definition is
 public configuration. Supply the actual account and credential at the prompt.
 
-For example, to send an opaque token in a header and remove two fields from
-JSON responses:
+For example, send an opaque token in a header, drop `private_key` across the
+profile and drop `result.token` only on `/issue`:
 
 ```json
 {
@@ -15,18 +15,21 @@ JSON responses:
   "credential": {"kind": "static", "expiry": "none"},
   "inject": [{"header": "Authorization", "value": "Bearer {secret}"}],
   "response": {
-    "denyPaths": [{"suffix": "/issue"}],
     "filter": {
       "requireJson": false,
-      "drop": [{"names": ["token", "private_key"]}]
+      "drop": [
+        {"names": ["private_key"]},
+        {"paths": [{"equals": "/issue"}], "parents": ["result"], "names": ["token"]}
+      ]
     }
   }
 }
 ```
 
 Supply `version`, `label` (1–64 printable ASCII characters), `credential` and
-`inject`. `response` is optional. Use unique keys and only the fields described
-here. Both the file and its compact, sorted representation must fit in 16 KiB.
+`inject`. For static credentials, `response` is optional. Use unique keys and
+only the fields described here. Both the file and its compact, sorted
+representation must fit in 16 KiB.
 Enrollment binds that representation and its SHA-256 digest to the encrypted
 record. To change policy, lock, remove and enroll the profile again.
 
@@ -44,6 +47,12 @@ For password login, replace the credential object with one like this:
   "usernameField": "user", "passwordField": "password", "tokenField": "access"
 }
 ```
+
+Also add `{"paths":[{"equals":"/session"}],"names":["access"]}` to
+`response.filter.drop`. For password login, cover `tokenField` with a drop
+using only `names` or `nameContains` and optional `paths` matching the login
+route without a trailing slash. A profile-wide drop also works. The broker's
+own login is private. A client request to that route gets the filtered reply.
 
 Use an origin-relative request target (up to 8192 characters) and top-level
 JSON field names (1–128 printable ASCII characters). Use distinct username
@@ -64,25 +73,33 @@ of injection headers in total.
 
 ## Response policy
 
-List every credential issuance endpoint in `response.denyPaths`. Use up to 32
-objects, each with one of `equals`, `suffix` or `contains` and a nonempty
-printable ASCII path fragment of up to 512 characters. Write decoded paths.
-Comparison ignores case, strips the query and percent-decodes the path once.
-`equals` and `suffix` ignore trailing slashes on both sides. The login path is
-automatically denied. A match withholds the response at any status, **not the
-request**. Test alternate routes against the actual upstream API.
+Apply `shapes` and `drop` rules at every HTTP status. In the example above,
+for both 200 and 403 on `/issue`, the client receives `{"result":{"id":7},"owner":"sam"}`
+from `{"result":{"token":"new","id":7},"owner":"sam"}` with `filtered: true`.
+On `/other` the same body passes through unchanged. A path match alone neither
+removes fields nor marks the reply as filtered.
+
+To scope a shape or drop, supply `paths` with 1–32 alternatives. Each object
+takes one of `equals`, `suffix` or `contains` with a decoded printable ASCII
+string of 1–512 characters. Match case-insensitively after stripping the query
+and percent-decoding the path once. `equals` and `suffix` ignore trailing
+slashes on both sides. Supply at least one non-slash character in a suffix.
+Omit `paths` to apply the rule everywhere. Combine all matching rules with
+the profile-wide rules. Review alternate routes and add shape checks for
+containers that must have a particular structure.
 
 Without `response.filter`, all JSON fields pass through, including fields named
 `token` or `password`. The mandatory echo checks cover known credentials, not
 arbitrary transformations or newly issued secrets. Add explicit drop rules.
 
-In `filter`, set `requireJson` to a boolean. With `true`, every nonempty body
-must be JSON. With `false` or no filter, declared or detected JSON must still
-parse strictly, including unique object keys. Other content passes the raw echo
-check. Empty bodies need no parsing.
+For a matching `paths` selector or the login route, nonempty bodies must be
+JSON objects or arrays. Elsewhere set `requireJson` to `true` to require JSON
+for every nonempty body, or `false` to allow other content. Always use a
+boolean in `filter`. Declared or detected JSON must parse strictly with unique
+object keys. Empty bodies need no parsing. Echo checks precede field removal.
 
 Use up to 128 rules total across the optional `shapes` and `drop` arrays.
-Rules apply throughout the profile. For example:
+For example:
 
 ```json
 {
@@ -118,6 +135,6 @@ All matching shapes must pass before evaluating drops. `expect` accepts
 condition, or null). A mismatch rejects the response with `filter_failed`.
 
 A matching drop removes the whole field unless its optional `except` selector
-matches. An exception can use any nonempty combination of conditions above.
+matches. Use field conditions only inside `except`, not `paths`.
 It applies only to that rule. Other drops still apply and retained containers
 are inspected recursively. Treat a reply marked `filtered` as partial.

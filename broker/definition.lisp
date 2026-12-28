@@ -1,7 +1,7 @@
 (in-package #:clustergeist-broker)
 
 (defconstant +definition-limit+ 16384)
-(defstruct definition text label credential kind inject header-keys templates deny-paths filter)
+(defstruct definition text label credential kind inject header-keys templates filter)
 
 (defun definition-digest (definition)
   (with-input-from-string (input (definition-text definition)) (sha256-input input)))
@@ -68,13 +68,28 @@
     (require-definition (some (lambda (parts) (member :secret parts)) templates))
     (values (nreverse keys) (nreverse templates))))
 
-(defun validate-denials (rules)
-  (definition-array rules 0 32)
+(defun validate-filter-paths (rules)
+  (definition-array rules 1 32)
   (loop for rule across rules do
     (definition-fields rule "equals" "suffix" "contains")
-    (require-definition (and (= 1 (hash-table-count rule))
-                             (loop for path being the hash-values of rule
-                                   always (definition-string-p path 512))))))
+    (require-definition (= 1 (hash-table-count rule)))
+    (let ((path (or (getv rule "equals") (getv rule "suffix") (getv rule "contains"))))
+      (require-definition (definition-string-p path 512))
+      (when (getv rule "suffix") (require-definition (plusp (length (string-right-trim "/" path)))))))
+  (filter-check-distinct rules))
+
+(defun validate-login-filter (credential filter)
+  ;; A client can submit a separate request to the login endpoint. Require
+  ;; coverage even without a trailing slash and regardless of the token value.
+  (let ((path (string-right-trim "/" (inspection-path (getv credential "path"))))
+        (name (field-name (getv credential "tokenField"))))
+    (require-definition
+     (some (lambda (rule)
+             (and (rule-applies-p rule path)
+                  (filter-name-matches-p rule name)
+                  (loop for key being the hash-keys of rule
+                        always (member key '("paths" "names" "nameContains") :test #'equal))))
+           (getv filter "drop")))))
 
 (defun parse-definition (text)
   (unless (stringp text) (fail "invalid-definition"))
@@ -83,17 +98,16 @@
                  (error () (fail "invalid-definition"))))
          (label (getv data "label")) (credential (getv data "credential"))
          (inject (getv data "inject")) (response (or (getv data "response") (obj)))
-         (deny (or (getv response "denyPaths") #())) (filter (getv response "filter")))
+         (filter (getv response "filter")))
     (definition-fields data "version" "label" "credential" "inject" "response")
     (require-definition (and (eql 1 (getv data "version")) (definition-string-p label 64)))
-    (definition-fields response "denyPaths" "filter")
-    (validate-denials deny)
+    (definition-fields response "filter")
     (when filter (validate-filter filter))
     (let ((canonical (encode-json data :canonical t))
           (kind (handler-case (validate-credential credential)
                   (broker-error () (fail "invalid-definition")))))
+      (when (equal kind "password-login") (validate-login-filter credential filter))
       (when (> (length (utf8 canonical)) +definition-limit+) (fail "definition-too-large"))
       (multiple-value-bind (keys templates) (compile-injections inject)
         (make-definition :text canonical :label label :credential credential :kind kind
-                         :inject inject :header-keys keys :templates templates
-                         :deny-paths deny :filter filter)))))
+                         :inject inject :header-keys keys :templates templates :filter filter)))))

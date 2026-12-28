@@ -2,14 +2,16 @@
 
 * Verify a profile
 
-1. Get the adapter, [[file:DEFINITIONS.md][definition]] and test cases for your API version from the client library's author. Review every reachable token issuance and credential export path. Denying a response does not prevent an upstream operation. Restrict the account at the server.
+1. Get the adapter, [[file:DEFINITIONS.md][definition]] and test cases for your API version from the client library's author. Review the field rules for every reachable token issuance and credential export path. Restrict operations at the server.
 2. Follow the [[file:README.org][operator guide]] to enroll a test account. Check the label, credential kind and locked state with ~sudo clustergeist-brokerctl status~. From the configured login, try a read through the adapter and expect ~locked~.
-3. Unlock briefly. Verify the upstream identity, an allowed read and an HTTP denial. Use synthetic data to check that private fields are removed and the client treats filtered results as partial. Include error responses and paths with different response formats. The same filter applies across the profile.
+3. Unlock briefly. Verify the upstream identity, an allowed read and an HTTP denial. Use synthetic data to check which fields survive on matching and unrelated paths, including error responses. Treat filtered results as partial.
 4. Test token expiry and revocation. For password login, verify renewal after expiry or a 401 without replaying the operation. Lock the profile and confirm the next read fails with ~locked~.
 
 * Upgrade and rollback
 
 Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
+
+Before upgrading from ~response.denyPaths~, review each route and identify the fields to remove. Replace the old list with ~paths~ on the corresponding [[file:DEFINITIONS.md][shape and drop rules]]. For password login, include a drop for ~tokenField~ on the login route. Lock and remove affected profiles before upgrading, then enroll them with the reviewed definitions. Old definitions with ~denyPaths~ or missing login coverage fail validation.
 
 Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
 

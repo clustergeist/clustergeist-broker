@@ -4,7 +4,7 @@
   (parse-definition
    (if (equal kind "static")
        "{\"version\":1,\"label\":\"test\",\"credential\":{\"kind\":\"static\",\"expiry\":\"none\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}"
-       "{\"version\":1,\"label\":\"test\",\"credential\":{\"kind\":\"password-login\",\"expiry\":\"jwt\",\"path\":\"/login\",\"usernameField\":\"username\",\"passwordField\":\"password\",\"tokenField\":\"token\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}")))
+      (encode-json (auth-spec nil)))))
 
 (defun session-test-record (name kind origin account secret)
   (bind-secret (profile-metadata name (session-test-definition kind) origin account nil) secret))
@@ -117,12 +117,11 @@
          (registry (make-registry)) (logins 0) (writes 0) (status 200)
          (login-hook nil) (write-hook nil))
     (labels ((login (profile definition)
-               (declare (ignore definition))
                (assert (eq profile record))
                (incf logins)
                (when login-hook (funcall login-hook))
                (let ((token (format nil "fixture-~D" logins)))
-                 (values (list (cons "Authorization" (concatenate 'string "Bearer " token)))
+                 (values (injection-headers definition (getv profile "account") token)
                          (+ (get-universal-time) 100) token)))
              (exchange (&rest args)
                (declare (ignore args))

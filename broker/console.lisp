@@ -82,11 +82,13 @@
           do (format tty "Inject ~A (~A)~%" (getv rule "header")
                      (if (member :secret parts) "secret" "account only")))
     (let ((filter (definition-filter definition)))
-      (format tty "Denied paths: ~A~@[ plus login ~A~]~%Filter: ~A~%"
-              (encode-json (definition-deny-paths definition)) (getv credential "path")
+      (format tty "Filter: ~A~%"
               (if filter (format nil "~D shape, ~D drop rules; require JSON: ~A"
                                  (length (getv filter "shapes")) (length (getv filter "drop"))
-                                 (encode-json (getv filter "requireJson"))) "none")))
+                                 (encode-json (getv filter "requireJson"))) "none"))
+      (dolist (kind '("shapes" "drop"))
+        (loop for rule across (or (getv filter kind) #()) when (getv rule "paths")
+              do (format tty "  ~A: ~A~%" kind (encode-json rule)))))
     (finish-output tty)))
 
 (defun enroll-profile (name definition-path)

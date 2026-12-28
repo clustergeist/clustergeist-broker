@@ -82,8 +82,9 @@
           ((string= target "/cookies")
            (values "200 OK" (bytes "ok") '("Set-Cookie: sid=fixture" "Authorization: dummy"
                                               "X-Grant: unused" "X-Actor: unused")))
-          ((string= target "/document")
-           (values "200 OK" (bytes "{\"token\": \"extra\", \"owner\": \"test\"}")
+          ((member target '("/document" "/issue" "/issue?status=403") :test #'string=)
+           (values (if (string= target "/issue?status=403") "403 Forbidden" "200 OK")
+                   (bytes "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"sam\"}")
                    '("Content-Type: application/json" "Digest: fixture")))
           ((string= target "/broken")
            (values "200 OK" (bytes "invalid") '("Content-Type: application/json")))

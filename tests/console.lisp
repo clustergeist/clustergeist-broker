@@ -3,8 +3,9 @@
 (defun test-enrollment-bounds ()
   ;; Quotes exercise escaping in both the definition and the record.
   (let* ((spec (auth-spec "none")) (registry (make-registry))
-         (rules (loop repeat 15 collect (obj "contains" (make-string 512 :initial-element #\")))))
-    (setf (gethash "denyPaths" (getv spec "response")) (coerce rules 'vector))
+         (rules (loop for i below 15 collect
+                  (obj "contains" (format nil "~C~A" (code-char (+ 65 i)) (make-string 511 :initial-element #\"))))))
+    (setf (gethash "paths" (aref (getv spec "response" "filter" "drop") 0)) (coerce rules 'vector))
     (let* ((json (encode-json spec))
            (input (concatenate 'string json (make-string (- +definition-limit+ (length json))
                                                          :initial-element #\Space)))

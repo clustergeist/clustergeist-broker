@@ -7,16 +7,14 @@
 (defun fixture-credential (name)
   (format nil "synthetic-~A-~A" name (sb-posix:getpid)))
 
-(defun fixture-definition (filtered)
+(defun fixture-definition (drop)
   (let ((data (obj "version" 1 "label" "fixture"
                    "credential" (obj "kind" "static" "expiry" "none")
                    "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
                                     (obj "header" "X-Actor" "value" "{account}")))))
-    (when filtered
+    (when drop
       (setf (gethash "response" data)
-            (obj "denyPaths" (vector (obj "equals" "/denied"))
-                 "filter" (obj "requireJson" :false
-                               "drop" (vector (obj "names" #("token")))))))
+            (obj "filter" (obj "requireJson" :false "drop" (vector drop)))))
     (parse-definition (encode-json data))))
 
 (defun fixture-prepare (control name)
@@ -24,9 +22,9 @@
     (assert (stringp (getv reply "authorization")))
     (getv reply "authorization")))
 
-(defun fixture-unlock (control fixture name &key (seconds 60) filtered
+(defun fixture-unlock (control fixture name &key (seconds 60) drop
                                              (authorization (fixture-prepare control name)))
-  (let ((metadata (profile-metadata name (fixture-definition filtered)
+  (let ((metadata (profile-metadata name (fixture-definition drop)
                                     (fixture:origin fixture) "test" (fixture:certificate fixture))))
     (call-socket control (obj "command" "unlock" "authorization" authorization
                               "record" (bind-secret metadata (fixture-credential name))
@@ -100,20 +98,21 @@
     (let ((code (expect-rejection (request socket "test" "GET" target))))
       (assert (equal code "unsafe_response")))))
 
-(defun verify-definition-policy (socket)
-  (multiple-value-bind (status headers body filtered) (request socket "test" "GET" "/document")
-    (assert (= 200 status))
-    (assert (not filtered))
-    (assert (assoc "Digest" headers :test #'string-equal))
-    (assert (equal (text body) "{\"token\": \"extra\", \"owner\": \"test\"}")))
-  (multiple-value-bind (status headers body filtered) (request socket "second" "GET" "/document")
-    (assert (= 200 status))
-    (assert filtered)
-    (assert (not (assoc "Digest" headers :test #'string-equal)))
-    (let ((document (decode-json (text body))))
-      (assert (= 1 (hash-table-count document)))
-      (assert (equal "test" (getv document "owner")))))
-  (assert (equal "unsafe_response" (expect-rejection (request socket "second" "GET" "/denied"))))
+(defun verify-definition-policy (fixture other socket)
+  (flet ((check (server profile target expected-status expected-body changed)
+           (let ((before (length (fixture:history server))))
+             (multiple-value-bind (status headers body filtered) (request socket profile "GET" target)
+               (assert (= (1+ before) (length (fixture:history server))))
+               (assert (equal target (fixture:wire-target (first (fixture:history server)))))
+               (assert (= status expected-status))
+               (assert (eq filtered changed))
+               (assert (equal (text body) expected-body))
+               (assert (assoc "X-Unknown" headers :test #'string-equal))
+               (assert (eq changed (null (assoc "Digest" headers :test #'string-equal))))))))
+    (check other "second" "/issue" 200 "{\"result\":{\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/issue?status=403" 403 "{\"result\":{\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/document" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"sam\"}" nil)
+    (check fixture "test" "/issue" 200 "{\"result\":{\"token\":\"new\",\"id\":7}}" t))
   (assert (equal "filter_failed" (expect-rejection (request socket "test" "GET" "/broken"))))
   (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
     (assert (equal "filter_failed"
@@ -167,8 +166,10 @@
        (setf stale (fixture-prepare control "restart"))
        (expect-rejection (call-socket socket (obj "command" "status") nil))
        (expect-rejection (request socket "test" "GET" "/"))
-       (fixture-unlock control fixture "test")
-       (fixture-unlock control other "second" :seconds :null :filtered t)
+       (let ((paths (vector (obj "equals" "/issue"))))
+         (fixture-unlock control fixture "test" :drop (obj "paths" paths "names" #("owner")))
+         (fixture-unlock control other "second" :seconds :null
+                         :drop (obj "paths" paths "names" #("token") "parents" #("result"))))
        (let* ((status (call-socket control (obj "command" "status") nil))
               (profiles (getv status "profiles")))
          (assert (= 2 (length profiles)))
@@ -178,7 +179,7 @@
            (assert (not (search (fixture-credential name) (encode-json status))))))
        (verify-forwarding fixture socket)
        (verify-boundaries fixture socket)
-       (verify-definition-policy socket)
+       (verify-definition-policy fixture other socket)
        (verify-concurrency fixture other socket control)
        (when (equal "1" (uiop:getenv "BROKER_BENCHMARK"))
          (benchmark-fixture "direct" (lambda () (https (fixture:origin other)
@@ -188,7 +189,7 @@
        (fixture-unlock control fixture "test")
        (call-socket control (obj "command" "lock") nil)
        (dolist (name '("test" "second")) (expect-rejection (request socket name "GET" "/")))
-       (fixture-unlock control other "second" :seconds :null :filtered t)
+       (fixture-unlock control other "second" :seconds :null)
        (assert (= 200 (request socket "second" "GET" "/")))))
     (call-with-server directory uid uid
                       (lambda ()
