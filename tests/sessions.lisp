@@ -112,6 +112,7 @@
   (test-profile-isolation)
   (test-unlock-authorizations)
   (test-injection-before-renewal)
+  (test-prefix-validation-before-renewal)
   (let* ((record (session-test-record "lab" "password-login" "https://test.invalid"
                                       "fixture" "fixture-password"))
          (message (obj "profile" "lab" "method" "PUT" "target" "/example" "headers" #()))
@@ -241,3 +242,39 @@
     (assert (and (= logins 1) (zerop exchanges)))
     (assert (= 200 (getv (forward-request registry message (utf8 "{\"password\":null}")) "status")))
     (assert (and (= logins 2) (= exchanges 1)))))
+
+(defun test-prefix-validation-before-renewal ()
+  (let* ((spec (auth-spec nil))
+         (filter (getv spec "response" "filter"))
+         (definition (progn (setf (gethash "requireJsonPrefixes" filter) #("/protected"))
+                            (parse-definition (encode-json spec))))
+         (record (bind-secret (profile-metadata "lab" definition "https://test.invalid" "fixture" nil)
+                              "fixture-password"))
+         (registry (make-registry))
+         (calls 0)
+         (token (auth-test-jwt (+ (get-universal-time) 3600))))
+    (labels ((exchange (origin ca method target fields body auth)
+               (declare (ignore origin ca method target fields body auth))
+               (incf calls)
+               (values 200 nil (utf8 (encode-json (obj "result" token)))))
+             (login (profile def) (authenticate profile def #'exchange)))
+      (setf (registry-login registry) #'login (registry-exchange registry) #'exchange)
+      (let ((authorization (getv (control-command registry (obj "command" "prepare" "name" "lab")) "authorization")))
+        (control-command registry (obj "command" "unlock" "authorization" authorization
+                                       "seconds" :null "record" record)))
+      (setf calls 0 (session-expiry (active-session registry "lab")) 0)
+      (dolist (target '("/protected%2fname" "/protected//name" "/protected/../name"
+                        "/." "/.." "/./other" "/../other" "/other/." "/other/.."
+                        "/other/./name" "/other/../name" "/other;param" "/other\\name"
+                        "/other/%" "/other/%2" "/other/%GG" "/other/%252e"))
+        (assert (equal "invalid-request"
+                       (handler-case
+                           (progn (forward-request registry (obj "profile" "lab" "method" "GET"
+                                                                  "target" target "headers" #())
+                                                   (utf8 "")) nil)
+                         (broker-error (e) (broker-error-code e)))))
+        (assert (zerop calls)))
+      (assert (= 200 (getv (forward-request registry (obj "profile" "lab" "method" "GET"
+                                                           "target" "/protected/name?x=%2f" "headers" #())
+                                            (utf8 "")) "status")))
+      (assert (= 2 calls)))))

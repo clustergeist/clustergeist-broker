@@ -46,9 +46,10 @@ For password login, replace the credential object with one like this:
 }
 ```
 
-For password login, cover the login path with `requireJson` and include the
-exact top-level selector `["access"]` in `response.filter.drop`. The broker's
-own login is private. A client request to that route gets the filtered reply.
+For password login, cover the login path with `requireJson` or
+`requireJsonPrefixes` and include the exact top-level selector `["access"]` in
+`response.filter.drop`. The broker's own login is private. A client request to
+that route gets the filtered reply.
 
 Use an origin-relative request target (up to 8192 characters) and top-level
 JSON field names (1–128 printable ASCII characters). Use distinct username
@@ -83,17 +84,39 @@ request paths require JSON for nonempty responses:
 
 - `true` covers every path.
 - `false` covers no paths and requires an empty `drop` list.
-- An array of exact paths covers those paths. Matching ignores the query,
-  decodes percent escapes, ignores case and trailing slashes.
+- An array of exact paths covers those paths.
+
 The path array contains 1–128 origin-relative paths without queries, each at
 most 512 characters. Omit `response` or `filter` when no field filtering is
 needed. Both `requireJson` and `drop` are required when `filter` is present.
 
-Scoped coverage matches the target after the normalization described above. It
-does not account for upstream aliases, dot-segment resolution, rewrites or
-repeated decoding. Inventory and configure every reachable alias, including
-aliases of the login endpoint, or use `requireJson: true`. The password-login
-validation checks only the declared normalized login path.
+Optionally add `requireJsonPrefixes` alongside an exact-path array. It contains
+1–128 literal absolute paths, each at most 512 characters, without queries.
+The root `/` and duplicate normalized prefixes are rejected. A prefix covers
+itself and descendants at segment boundaries: `/api/secrets` covers
+`/api/secrets/node` but not `/api/secrets-extra`. Coverage is the union of exact
+paths and prefixes, with the same `drop` rules for both.
+
+With prefixes, configured exact paths, prefixes and the path component of a
+password-login target must contain only ASCII unreserved characters and `/`.
+Percent escapes, repeated slashes, backslashes, semicolons and `.` or `..`
+segments are rejected. One trailing slash is permitted and ignored for matching.
+Matching ignores case and the request query. The broker applies this strict
+path grammar to every client request under the profile before authentication
+or forwarding. It forwards the original query and target unchanged. Login
+targets retain their existing query rules.
+
+Without prefixes, exact-path matching retains its existing behavior: it ignores
+the query, decodes percent escapes once, ignores case and trims trailing slashes.
+
+Scoped coverage does not account for upstream aliases, proxy rewrites or
+routing based on query, method or headers. Inventory client targets and all
+reachable routes, including login aliases and plugin and error responses, and
+verify normalization and routing throughout the proxy and upstream chain.
+The strict grammar rejects otherwise valid encoded names and unusual targets.
+Uncovered routes bypass field filtering, so this policy does not establish
+complete secret isolation. Use `requireJson: true` where all responses can be
+required to be JSON.
 
 The policy applies at every HTTP status, including errors. On covered paths,
 nonempty bodies must parse as JSON with unique object keys. Empty bodies pass

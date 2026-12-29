@@ -5,7 +5,7 @@
 
 (defun validate-filter (filter)
   "Validate exact JSON field paths. NULL visits one collection level."
-  (definition-fields filter "requireJson" "drop")
+  (definition-fields filter "requireJson" "requireJsonPrefixes" "drop")
   (let ((required (getv filter "requireJson")))
     (unless (member required '(t :false))
       (definition-array required 1 128)
@@ -13,7 +13,21 @@
         (require-definition (definition-string-p path 512))
         (handler-case (check-request "GET" path nil (utf8 ""))
           (broker-error () (fail "invalid-definition")))
-        (require-definition (not (find #\? path))))))
+        (require-definition (not (find #\? path)))))
+    (multiple-value-bind (prefixes present) (gethash "requireJsonPrefixes" filter)
+      (when present
+        (require-definition (filter-array-p required))
+        (definition-array prefixes 1 128)
+        (loop for path across required do (require-definition (strict-path-p path)))
+        (let ((seen (make-hash-table :test #'equal)))
+          (loop for prefix across prefixes do
+            (require-definition (and (definition-string-p prefix 512)
+                                     (not (find #\? prefix))
+                                     (strict-path-p prefix)
+                                     (not (equal prefix "/"))))
+            (let ((normalized (string-downcase (string-right-trim "/" prefix))))
+              (require-definition (not (gethash normalized seen)))
+              (setf (gethash normalized seen) t)))))))
   (let ((paths (getv filter "drop")))
     (definition-array paths 0 128)
     (when (eq :false (getv filter "requireJson"))

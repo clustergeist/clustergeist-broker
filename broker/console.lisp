@@ -93,6 +93,9 @@
               (if filter (format nil "~D redact path~:P; require JSON: ~A"
                                  (length (getv filter "drop"))
                                  (encode-json (getv filter "requireJson"))) "none"))
+      (when (getv filter "requireJsonPrefixes")
+        (format tty "  require JSON prefixes: ~A~%"
+                (encode-json (getv filter "requireJsonPrefixes"))))
       (loop for path across (or (getv filter "drop") #())
             do (format tty "  redact: ~A~%" (encode-json path))))
     (finish-output tty)))

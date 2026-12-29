@@ -7,7 +7,7 @@
 (defun fixture-credential (name)
   (format nil "synthetic-~A-~A" name (sb-posix:getpid)))
 
-(defun fixture-definition (drop)
+(defun fixture-definition (drop &optional prefixes)
   (let ((data (obj "version" 2 "label" "fixture"
                    "credential" (obj "kind" "static" "expiry" "none")
                    "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
@@ -15,6 +15,8 @@
                    "response" (obj "dropHeaders" #("Authorization" "Set-Cookie" "X-Grant" "X-Actor")
                                     "filter" (obj "requireJson" #("/issue" "/broken" "/malformed" "/secret-echo")
                                                  "drop" (if drop (vector drop) #()))))))
+    (when prefixes
+      (setf (gethash "requireJsonPrefixes" (getv data "response" "filter")) prefixes))
     (parse-definition (encode-json data))))
 
 (defun fixture-prepare (control name)
@@ -22,9 +24,9 @@
     (assert (stringp (getv reply "authorization")))
     (getv reply "authorization")))
 
-(defun fixture-unlock (control fixture name &key (seconds 60) drop
-                                             (authorization (fixture-prepare control name)))
-  (let* ((metadata (profile-metadata name (fixture-definition drop)
+(defun fixture-unlock (control fixture name &key (seconds 60) drop prefixes
+                                              (authorization (fixture-prepare control name)))
+  (let* ((metadata (profile-metadata name (fixture-definition drop prefixes)
                                      (fixture:origin fixture) "test" (fixture:certificate fixture)))
          (record (bind-secret metadata (fixture-credential name))))
     (setf (gethash "version" record) 1
@@ -151,6 +153,32 @@
   (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
     (assert (equal "filter_failed"
                    (expect-rejection (request socket "test" "POST" "/malformed" :body (utf8 body)))))))
+(defun verify-prefix-policy (fixture control socket)
+  (fixture-unlock control fixture "prefix" :drop #("owner") :prefixes #("/protected"))
+  (dolist (target '("/protected/name" "/protected/name?status=403"))
+    (multiple-value-bind (status headers body filtered) (request socket "prefix" "GET" target)
+      (assert (= status (if (search "status=403" target) 403 200)))
+      (assert filtered)
+      (assert (equal (text body) "{\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}"))
+      (assert (not (assoc "Digest" headers :test #'string-equal)))
+      (assert (equal target (fixture:wire-target (first (fixture:history fixture)))))))
+  (multiple-value-bind (status headers body filtered) (request socket "prefix" "GET" "/boot/node1")
+    (declare (ignore headers))
+    (assert (= 200 status))
+    (assert (not filtered))
+    (assert (equal "boot script" (text body))))
+  (assert (equal "filter_failed" (expect-rejection (request socket "prefix" "GET" "/protected/broken"))))
+  (let ((before (length (fixture:history fixture))))
+    (assert (equal "invalid-request" (expect-rejection (request socket "prefix" "GET" "/protected%2fname"))))
+    (assert (= before (length (fixture:history fixture)))))
+  ;; An exact-only profile still decodes the path for inspection but forwards it unchanged.
+  (multiple-value-bind (status headers body filtered) (request socket "test" "GET" "/%69ssue")
+    (declare (ignore headers))
+    (assert (= 200 status))
+    (assert filtered)
+    (assert (equal (text body) "{\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}"))
+    (assert (equal "/%69ssue" (fixture:wire-target (first (fixture:history fixture)))))))
+
 (defun verify-concurrency (fixture other socket control)
   ;; Hold six writes upstream, filling that origin's capacity without relying on sleeps.
   (let ((pending nil))
@@ -213,6 +241,7 @@
        (verify-boundaries fixture socket)
         (verify-body-secrets fixture control socket)
        (verify-definition-policy fixture other socket)
+        (verify-prefix-policy fixture control socket)
        (verify-concurrency fixture other socket control)
        (when (equal "1" (uiop:getenv "BROKER_BENCHMARK"))
          (benchmark-fixture "direct" (lambda () (https (fixture:origin other)

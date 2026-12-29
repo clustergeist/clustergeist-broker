@@ -17,6 +17,8 @@
                      (nth-value 1 (gethash "bodySecrets" message))))
       (fail "invalid-request"))
     (check-request method target headers body (definition-header-keys definition))
+    (when (getv (definition-filter definition) "requireJsonPrefixes")
+      (unless (strict-path-p target) (fail "invalid-request")))
     (call-with-capacity
      registry origin
      (lambda ()

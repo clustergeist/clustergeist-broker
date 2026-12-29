@@ -33,6 +33,12 @@ The HTTPS origin is fixed by the profile. The transport accepts:
 - A target of up to 8,192 printable ASCII characters beginning with a single slash. Encode spaces, `#` and backslashes.
 - Up to 128 ASCII headers totaling at most 64 KiB. The entire JSON metadata object must also fit in 64 KiB. Omit `Host`, framing headers, proxy credentials and `Range`. If sending `Accept-Encoding`, use `identity`.
 
+Profiles with `requireJsonPrefixes` impose a stricter grammar on every request
+path: only ASCII unreserved characters and `/`, without repeated slashes or
+`.` and `..` segments. One trailing slash is permitted. Percent escapes are
+not accepted in the path. The query is unchanged. Invalid paths are rejected
+before authentication or forwarding. See [response policy](DEFINITIONS.md#response-policy).
+
 Omit every header injected by the profile, including account-only headers. Reserved names also include `Authorization`, `Cookie`, `Cookie2`, `X-Auth-Token`, `X-Api-Key`, `X-Access-Tokens`, `X-*-User-Name` and `X-*-User-Token`. For collision checks, names are case-insensitive and underscores count as hyphens.
 
 ## Body secrets
@@ -60,7 +66,7 @@ Read the response body using B. Expect `filtered: true` if the broker withheld h
 
 The enrolled field rules apply at every HTTP status. A path match alone does not set `filtered`. A false flag makes no guarantee that the data is safe. The broker compares fields only with configured names and structure, not with credential values.
 
-On paths covered by `requireJson`, nonempty bodies must parse as JSON with unique object keys. Uncovered bodies pass through without field filtering. Empty bodies need no parsing. See [response policy](DEFINITIONS.md#response-policy) for coverage and header filtering.
+On paths covered by `requireJson` or `requireJsonPrefixes`, nonempty bodies must parse as JSON with unique object keys. Prefixes cover their path and descendants on segment boundaries, including error responses. Uncovered bodies pass through without field filtering. Empty bodies need no parsing. See [response policy](DEFINITIONS.md#response-policy) for coverage and header filtering.
 
 ## Failures
 
