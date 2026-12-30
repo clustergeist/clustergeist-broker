@@ -13,7 +13,7 @@ Choose a [[file:DEFINITIONS.md][version 3 profile definition]] for the API you r
 
 * Install the service
 
-Use x86-64 or arm64 Linux with systemd, Git, SBCL with ASDF, GNU Make, GNU coreutils, ~cmp~, ~flock~, ~getent~, ~groupadd~, ~useradd~, ~usermod~ and ~sudo~. Install [[https://github.com/FiloSottile/age][age]] at ~/usr/bin/age~ and [[https://curl.se/][curl]] with OpenSSL at ~/usr/bin/curl~.
+Use x86-64 or arm64 Linux with systemd, Git, SBCL with ASDF, GNU Make, GNU coreutils, ~cmp~, ~flock~, ~getent~, ~groupadd~, ~useradd~, ~usermod~ and ~sudo~. Install [[https://github.com/FiloSottile/age][age]] and age-keygen at ~/usr/bin/age~ and ~/usr/bin/age-keygen~, and [[https://curl.se/][curl]] with OpenSSL at ~/usr/bin/curl~.
 
 Build as an ordinary user. Keep the checkout, build tools and compiler cache outside the client login's control.
 
@@ -48,7 +48,7 @@ clustergeist-brokerctl add lab --definition /etc/clustergeist-broker/lab.json
 
 Enter a bare origin such as ~https://controller.example.org:8443~, the account and an optional absolute CA file path. Leave the CA blank for system trust. For a custom CA, use a root-owned regular PEM file readable by the service under trusted directories.
 
-Check the displayed target and policy summary before entering the password or token. Choose a separate age passphrase and keep it outside the client session. Expect ~Added lab (locked).~ To allow ten minutes of access, enter the age passphrase when prompted:
+Check the displayed target and policy summary before entering the password or token. On the first enrollment, choose an operator passphrase separate from upstream credentials and keep it outside the client session. If you leave it blank, age generates a passphrase for you to save. This passphrase protects all profiles. Expect ~Added lab (locked).~ To allow ten minutes of access, enter the operator passphrase when prompted:
 
 #+begin_src sh
 clustergeist-brokerctl unlock lab --duration 10m
@@ -56,6 +56,8 @@ clustergeist-brokerctl status
 #+end_src
 
 Check for ~unlocked~ and the remaining seconds. Try the read below from the client login, then run ~clustergeist-brokerctl lock lab~ as root. Repeat the read and expect the broker error ~locked~.
+
+To unlock all enrolled profiles for the same duration with one passphrase prompt, run ~clustergeist-brokerctl unlock --all --duration 10m~. Review the displayed targets first. Existing sessions for those profiles are replaced; failures are reported per profile.
 
 * Use a profile
 

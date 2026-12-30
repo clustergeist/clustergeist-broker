@@ -93,6 +93,7 @@
   (let ((buffer (make-array (1+ +record-limit+) :element-type '(unsigned-byte 8))))
     (unwind-protect
          (let ((size (read-sequence buffer stream)))
+            (when (and age-process (zerop size)) (require-age-success age-process))
            (unless (<= 1 size +record-limit+) (fail "invalid-record"))
            (when age-process (require-age-success age-process))
            (decode-json (sb-ext:octets-to-string buffer :end size :external-format :utf-8)
@@ -214,7 +215,7 @@
 
 ;; SBCL spawns a new process group. Give age the foreground while it prompts
 ;; on /dev/tty. Plaintext crosses only the child's stdin or stdout pipe.
-(defun run-age (tty arguments &optional plaintext ciphertext)
+(defun run-age (tty arguments &optional plaintext ciphertext (reader #'read-record))
   (let* ((fd (sb-sys:fd-stream-fd tty)) (original (sb-posix:tcgetattr fd))
          (group (sb-posix:getpgrp)) (process nil))
     (unless (= group (tty-group fd)) (fail "foreground-tty-required"))
@@ -234,7 +235,7 @@
              (close (sb-ext:process-input process)))
            (if plaintext
                (require-age-success process)
-               (read-record (sb-ext:process-output process) process)))
+                (funcall reader (sb-ext:process-output process) process)))
       (sb-sys:without-interrupts
         (when process
           (when (sb-ext:process-alive-p process)
@@ -249,6 +250,227 @@
                (sb-posix:tcsetattr fd sb-posix:tcsaflush original))
           (sb-sys:enable-interrupt sb-posix:sigttou :default))))))
 
+;; Prototype: publish the encrypted identity and its public recipient together.
+;; CREATE receives two paths and must create both files or signal an error. It
+;; must derive the recipient from the exact identity that it encrypts.
+(defun initialize-empty-identity-store (create)
+  (check-private-directory *credential-root*)
+  (let* ((destination (format nil "~A/.identity" *credential-root*))
+         (stage (sb-posix:mkdtemp (format nil "~A/.identity-stage-XXXXXX" *credential-root*)))
+         (encrypted (format nil "~A/identity.age" stage))
+         (recipient (format nil "~A/recipient" stage)))
+    (unwind-protect
+         (progn
+           (funcall create encrypted recipient)
+           (dolist (path (list encrypted recipient))
+             (let ((stat (sb-posix:lstat path)))
+               (unless (and (sb-posix:s-isreg (sb-posix:stat-mode stat))
+                            (= 1 (sb-posix:stat-nlink stat))
+                            (= (sb-posix:geteuid) (sb-posix:stat-uid stat))
+                            (<= 1 (sb-posix:stat-size stat) +encrypted-limit+))
+                 (fail "unsafe-identity")))
+             (sb-posix:chmod path #o600)
+             (with-open-file (file path :element-type '(unsigned-byte 8))
+               (sb-posix:fsync (sb-sys:fd-stream-fd file))))
+           (sync-directory stage)
+           (with-registry-update
+            (lambda ()
+              (unless (null (profile-names)) (fail "registry-not-empty"))
+              ;; LSTAT also detects a dangling symlink, unlike PROBE-FILE.
+              (when (handler-case (progn (sb-posix:lstat destination) t)
+                      (sb-posix:syscall-error (e)
+                        (if (= (sb-posix:syscall-errno e) sb-posix:enoent) nil (error e))))
+                (fail "identity-exists"))
+              (sb-posix:rename stage destination)
+              (handler-case (sync-directory *credential-root*)
+                (error () (fail "identity-durability-uncertain"))))))
+      (when (probe-file stage)
+        (dolist (path (list encrypted recipient))
+          (when (probe-file path) (sb-posix:unlink path)))
+        (sb-posix:rmdir stage)))))
+
+(defun run-age-keygen (arguments &optional input)
+  "Run age-keygen with bounded pipe I/O. INPUT and the result are octets."
+  (let ((process nil)
+        (buffer (make-string 4097))
+        (text (when input (sb-ext:octets-to-string input :external-format :ascii))))
+    (unwind-protect
+         (sb-ext:with-timeout 10
+           (setf process (sb-ext:run-program "/usr/bin/age-keygen" arguments
+                                              :input (if input :stream nil)
+                                              :output :stream :error nil :wait nil
+                                              :environment nil :external-format :ascii))
+           (when input
+             (write-sequence text (sb-ext:process-input process))
+             (close (sb-ext:process-input process)))
+           (let ((size (read-sequence buffer (sb-ext:process-output process))))
+             (unless (<= 1 size 4096) (fail "age-keygen-failed"))
+             (require-age-success process)
+             (sb-ext:string-to-octets buffer :end size :external-format :ascii)))
+      (fill buffer #\Null)
+      (when text (fill text #\Null))
+      (when process
+        (when (sb-ext:process-alive-p process)
+          (ignore-errors (sb-ext:process-kill process 9))
+          (sb-ext:process-wait process))
+        (sb-ext:process-close process)))))
+
+(defun initialize-global-identity (tty &optional (encrypt #'run-age))
+  "Create an encrypted age identity and the recipient derived from it."
+  (initialize-empty-identity-store
+   (lambda (encrypted recipient-path)
+     (let ((identity (run-age-keygen nil)))
+       (unwind-protect
+            (let ((recipient (run-age-keygen '("-y") identity)))
+              (unless (and (<= 6 (length recipient) 256)
+                           (equalp (subseq recipient 0 4) #(97 103 101 49))
+                           (= 10 (aref recipient (1- (length recipient)))))
+                (fail "age-keygen-failed"))
+              (funcall encrypt tty (list "-p" "-o" encrypted) identity)
+              (with-open-file (file recipient-path :direction :output :if-exists :error
+                                    :element-type '(unsigned-byte 8))
+                (write-sequence recipient file)))
+         (fill identity 0))))))
+
+(defun identity-file (name)
+  (handler-case
+      (let* ((directory (format nil "~A/.identity" *credential-root*))
+             (path (format nil "~A/~A" directory name)))
+        (check-private-directory directory)
+        (trusted-broker-path path)
+        (let ((stat (sb-posix:lstat path)))
+          (unless (and (sb-posix:s-isreg (sb-posix:stat-mode stat))
+                       (= #o600 (logand #o7777 (sb-posix:stat-mode stat)))
+                       (= (sb-posix:geteuid) (sb-posix:stat-uid stat))
+                       (= 1 (sb-posix:stat-nlink stat))
+                       (<= 1 (sb-posix:stat-size stat) (if (equal name "recipient") 256 +encrypted-limit+)))
+            (fail "unsafe-identity")))
+        path)
+    (sb-posix:syscall-error (e)
+      (if (= (sb-posix:syscall-errno e) sb-posix:enoent)
+          (fail "identity-missing")
+          (error e)))))
+
+(defun require-global-identity ()
+  (identity-file "identity.age")
+  (identity-file "recipient"))
+
+(defvar *verified-identity-recipient* nil)
+(defvar *check-identity-generation* nil)
+(defvar *identity-diagnostic-stream* nil)
+
+(defun identity-ciphertext-digest (stream)
+  (file-position stream 0)
+  (unwind-protect (sha256-input stream)
+    (file-position stream 0)))
+
+(defun check-identity-generation ()
+  (unless *check-identity-generation* (fail "identity-not-verified"))
+  (funcall *check-identity-generation*))
+
+(defun identity-stat-unchanged-p (before after)
+  (and (same-file-p before after)
+       (= (sb-posix:stat-size before) (sb-posix:stat-size after))
+       (= (sb-posix:stat-mtime before) (sb-posix:stat-mtime after))
+       (= (sb-posix:stat-ctime before) (sb-posix:stat-ctime after))
+       (= (sb-posix:stat-mode before) (sb-posix:stat-mode after))
+       (= (sb-posix:stat-nlink before) (sb-posix:stat-nlink after))))
+
+(defun read-identity (stream process)
+  (let ((buffer (make-array 4097 :element-type '(unsigned-byte 8))))
+    (unwind-protect
+         (let ((size (read-sequence buffer stream)))
+            (when (zerop size) (require-age-success process))
+           (unless (<= 1 size 4096) (fail "invalid-identity"))
+           (require-age-success process)
+           (subseq buffer 0 size))
+      (fill buffer 0))))
+
+(defun with-global-identity (tty function &optional (decrypt #'run-age))
+  (let* ((encrypted-path (identity-file "identity.age"))
+         (recipient-path (identity-file "recipient"))
+         (directory (format nil "~A/.identity" *credential-root*)))
+    (with-open-stream (encrypted (sb-sys:make-fd-stream
+                                  (sb-posix:open encrypted-path (logior sb-posix:o-rdonly sb-posix:o-nofollow))
+                                  :input t :element-type '(unsigned-byte 8)))
+      (with-open-stream (recipient-file (sb-sys:make-fd-stream
+                                       (sb-posix:open recipient-path (logior sb-posix:o-rdonly sb-posix:o-nofollow))
+                                       :input t :element-type '(unsigned-byte 8)))
+        (let* ((encrypted-stat (sb-posix:fstat (sb-sys:fd-stream-fd encrypted)))
+               (recipient-stat (sb-posix:fstat (sb-sys:fd-stream-fd recipient-file)))
+               (directory-stat (sb-posix:lstat directory))
+               (encrypted-digest (identity-ciphertext-digest encrypted))
+               (buffer (make-array 257 :element-type '(unsigned-byte 8)))
+               (size (read-sequence buffer recipient-file))
+               (recipient (subseq buffer 0 size))
+               (*identity-diagnostic-stream* tty)
+               (*check-identity-generation*
+                 (lambda ()
+                   (unless (and (same-file-p directory-stat (sb-posix:lstat directory))
+                                (identity-stat-unchanged-p encrypted-stat (sb-posix:fstat (sb-sys:fd-stream-fd encrypted)))
+                                (identity-stat-unchanged-p encrypted-stat (sb-posix:lstat (identity-file "identity.age")))
+                                (identity-stat-unchanged-p recipient-stat (sb-posix:fstat (sb-sys:fd-stream-fd recipient-file)))
+                                (identity-stat-unchanged-p recipient-stat (sb-posix:lstat (identity-file "recipient")))
+                                (equal encrypted-digest (identity-ciphertext-digest encrypted))
+                                (progn
+                                  (file-position recipient-file 0)
+                                  (let* ((current (make-array 257 :element-type '(unsigned-byte 8)))
+                                         (n (read-sequence current recipient-file)))
+                                    (equalp recipient (subseq current 0 n)))))
+                     (fail "identity-changed")))))
+          (unless (<= 6 size 256) (fail "unsafe-identity"))
+          (check-identity-generation)
+          (let ((identity (funcall decrypt tty '("-d") nil encrypted #'read-identity)))
+            (unwind-protect
+                 (let ((*verified-identity-recipient* (run-age-keygen '("-y") identity)))
+                   (unless (equalp *verified-identity-recipient* recipient) (fail "identity-mismatch"))
+                   (check-identity-generation)
+                   (funcall function identity))
+              (fill identity 0))))))))
+
+(defun decrypt-profile-with-identity (identity ciphertext-fd)
+  ;; age reads the identity from stdin and the captured ciphertext from a
+  ;; separate inherited descriptor. Keep it above the stdio descriptors.
+  (let ((fd (sb-posix:fcntl ciphertext-fd sb-posix:f-dupfd 20)) (process nil))
+    (unwind-protect
+         (sb-ext:with-timeout 120
+           (setf process (sb-ext:run-program "/usr/bin/age"
+                                             (list "-d" "-i" "-" (format nil "/proc/self/fd/~D" fd))
+                                              :input :stream :output :stream :error *identity-diagnostic-stream*
+                                             :environment nil :wait nil :preserve-fds (list fd)))
+           (write-sequence identity (sb-ext:process-input process))
+           (close (sb-ext:process-input process))
+           (read-record (sb-ext:process-output process) process))
+      (when process
+        (when (sb-ext:process-alive-p process)
+          (ignore-errors (sb-ext:process-kill process 9))
+          (sb-ext:process-wait process))
+        (sb-ext:process-close process))
+      (sb-posix:close fd))))
+
+(defun encrypt-profile-to-recipient (record path)
+  (check-enrollment-size record)
+  (check-identity-generation)
+  (let* ((recipient (string-right-trim '(#\Newline) (sb-ext:octets-to-string
+                                                    *verified-identity-recipient* :external-format :ascii)))
+         (bytes (utf8 (encode-json record)))
+         (process nil))
+    (unwind-protect
+         (sb-ext:with-timeout 120
+           (when (> (length bytes) +record-limit+) (fail "oversized-record"))
+           (setf process (sb-ext:run-program "/usr/bin/age" (list "-r" recipient "-o" path)
+                                              :input :stream :output nil :error *identity-diagnostic-stream*
+                                             :environment nil :wait nil))
+           (write-sequence bytes (sb-ext:process-input process))
+           (close (sb-ext:process-input process))
+           (require-age-success process))
+      (fill bytes 0)
+      (when process
+        (when (sb-ext:process-alive-p process)
+          (ignore-errors (sb-ext:process-kill process 9))
+          (sb-ext:process-wait process))
+        (sb-ext:process-close process)))))
+
 (defun unlock-message (record seconds authorization)
   (obj "command" "unlock" "record" record "seconds" seconds "authorization" authorization))
 
@@ -259,14 +481,6 @@
                                   (make-string +authorization-limit+ :initial-element #\0)))
          (bytes (utf8 (encode-json message))))
     (unwind-protect (check-frame-lengths (length bytes) 0)
-      (fill bytes 0))))
-(defun encrypt-profile (tty record path)
-  (check-enrollment-size record)
-  (let ((bytes (utf8 (encode-json record))))
-    (unwind-protect
-         (progn
-           (when (> (length bytes) +record-limit+) (fail "oversized-record"))
-           (run-age tty (list "-p" "-o" path) bytes))
       (fill bytes 0))))
 
 (defun publish-profile (metadata encrypt)
@@ -289,6 +503,7 @@
         (sync-directory stage)
         (with-registry-update
          (lambda ()
+            (when *check-identity-generation* (check-identity-generation))
            (when (probe-file (profile-directory name)) (fail "duplicate-profile"))
            (sb-posix:rename stage (profile-directory name))
            (sync-directory *credential-root*)))))))
@@ -326,6 +541,7 @@
           (sb-posix:fsync (sb-sys:fd-stream-fd file)))
         (with-registry-update
          (lambda ()
+            (when *check-identity-generation* (check-identity-generation))
            (check-fields metadata (stored-metadata name :verify t))
            (unless (and (same-file-p (sb-posix:fstat directory-fd)
                                      (sb-posix:lstat (profile-directory name)))

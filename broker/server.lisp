@@ -1,6 +1,7 @@
 (in-package #:clustergeist-broker)
 
 (defvar *audit-profile* nil)
+(defvar *audit-profiles* nil)
 
 (defun forward-request (registry message body)
   (let* ((name (check-name (getv message "profile")))
@@ -69,11 +70,14 @@
           (unless (zerop (length body)) (fail "invalid-command"))
           (setf *audit-profile* (let ((name (or (getv message "name") (getv message "record" "name"))))
                                   (when name (check-name name))))
-          (values (control-command registry message) nil (getv message "command")))
+          (let ((reply (control-command registry message)))
+            (when (equal (getv message "command") "prepare-all")
+              (setf *audit-profiles* (coerce (getv message "names") 'list)))
+            (values reply nil (getv message "command"))))
         (forward-request registry message body))))
 
 (defun serve-peer (registry socket expected-uid control id)
-  (let ((start (broker-boot-seconds)) (*audit-profile* nil)
+  (let ((start (broker-boot-seconds)) (*audit-profile* nil) (*audit-profiles* nil)
         (uid (broker-peer-uid socket)) (event (if control "control" "request")) (outcome "denied"))
     (unwind-protect
          (when (= uid expected-uid)
@@ -87,6 +91,7 @@
                (when action (setf event action))
                (setf outcome (or (getv reply "error") (getv reply "status") "ok"))
                (sb-sys:with-deadline (:seconds 5) (write-frame stream reply body)))))
-      (format *error-output* "~&id=~D uid=~D event=~A profile=~A result=~A ms=~D~%"
-              id uid event (or *audit-profile* "-") outcome
-              (round (* 1000 (- (broker-boot-seconds) start)))))))
+      (dolist (profile (or *audit-profiles* (list (or *audit-profile* "-"))))
+        (format *error-output* "~&id=~D uid=~D event=~A profile=~A result=~A ms=~D~%"
+                id uid event profile outcome
+                (round (* 1000 (- (broker-boot-seconds) start))))))))

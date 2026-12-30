@@ -9,9 +9,11 @@
 
 * Upgrade and rollback
 
-Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
+Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records, shared encrypted identity and custom CAs. Keep the operator passphrase separately. Review local systemd overrides and verify the authorized UID before each deployment.
 
 Older definitions are rejected. Before upgrading, inventory profiles and prepare version 3 definitions from their client libraries. Translate old selectors deliberately: each now applies wherever that JSON shape occurs, not only on selected paths. Review issued tokens, private fields, headers and text formats against the API version. For password login, include the top-level ~tokenField~ selector in ~issuedTokens~. Ensure credentials and named secrets can be reprovisioned. Lock and remove old profiles with the old CLI before cutover, then re-enroll with the reviewed definitions and verify their digest and coverage.
+
+Profiles enrolled before the shared operator identity use a different record format. Lock and remove them with the old CLI, then re-enroll them after upgrading. Keep the old release and its credential store backup for rollback.
 
 Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
 
@@ -22,7 +24,7 @@ sudo sh ./install-broker.sh --user alice
 sudo clustergeist-brokerctl status
 #+end_src
 
-Expect every profile to be locked. Check the installed binaries, unit and package receipt if the installer reports modifications. Switch the client and broker together. Test one profile using a read-only operation before unlocking others. To roll back, lock everything, repeat with the previous trusted build and select the matching client. Restore compatible profile directories while the service is stopped if needed. Keep the current installation receipt with its corresponding binaries and unit.
+Expect every profile to be locked. Check the installed binaries, unit and package receipt if the installer reports modifications. Switch the client and broker together. Test one profile using a read-only operation before unlocking others. To roll back, lock everything, repeat with the previous trusted build and select the matching client. Restore the matching profile store, including its shared identity if present, while the service is stopped. Keep the current installation receipt with its corresponding binaries and unit.
 
 * Provision body secrets
 
@@ -41,7 +43,7 @@ sudo clustergeist-brokerctl secret-replace lab bmc
 sudo clustergeist-brokerctl secret-remove lab bmc
 #+end_src
 
-Enter values at the non-echoing terminal prompt. To list or edit, decrypt the current record with its existing age passphrase. Each edit prompts for a new encryption passphrase, which may be the same as the old one. A successful edit locks the profile and invalidates pending unlocks. Unlock it again with the new passphrase. A request already submitted cannot be recalled. If the broker reports ~record-durability-uncertain~, verify the installed record before unlocking.
+Enter values at the non-echoing terminal prompt. To list or edit, enter the shared operator passphrase. A successful edit locks the profile and invalidates pending unlocks. Unlock it again with the same passphrase. A request already submitted cannot be recalled. If the broker reports ~record-durability-uncertain~, verify the installed record before unlocking.
 
 Upgrade the daemon before using the new record format or body-secret requests. An older daemon cannot unlock a versioned record. See the [[file:PROTOCOL.md#body-secrets][client protocol]] for JSON pointers and compatibility.
 * Replace a definition

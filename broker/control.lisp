@@ -28,6 +28,67 @@
     (setf (gethash authorization (registry-operations registry)) operation)
     (obj "authorization" authorization)))
 
+(defun prepare-unlock-all (registry names)
+  ;; Validate and reserve the entire batch before changing any session.
+  (unless (and (vectorp names) (not (stringp names))
+               (<= (length names) +operation-limit+))
+    (fail "invalid-command"))
+  (let ((seen (make-hash-table :test 'equal))
+        (operations (registry-operations registry)))
+    (loop for name across names do
+      (check-name name)
+      (when (gethash name seen) (fail "invalid-command"))
+      (setf (gethash name seen) t))
+    (let* ((replaced (loop for operation being the hash-values of operations
+                           count (and (not (operation-claimed operation))
+                                      (gethash (operation-name operation) seen))))
+           (count (length names)))
+      (when (> (+ (- (hash-table-count operations) replaced) count) +operation-limit+)
+        (fail "busy"))
+      (let* ((serial (registry-serial registry))
+             (deadline (+ (broker-boot-seconds) +authorization-lifetime+))
+             (batch (list nil))
+             (items (loop for name across names
+                          for authorization = (format nil "~X-~D" (registry-epoch registry) (incf serial))
+                          collect (make-operation :name name :authorization authorization
+                                                  :deadline deadline :batch batch)))
+             (reply (obj "authorizations"
+                         (coerce (loop for item in items collect
+                                   (obj "name" (operation-name item)
+                                        "authorization" (operation-authorization item)))
+                                 'vector))))
+        (when (> (length (utf8 (encode-json reply))) +wire-metadata-limit+)
+          (fail "invalid-command"))
+        (loop for name across names do
+          (drop-session registry name)
+          (invalidate-operations registry name))
+        (setf (registry-serial registry) serial)
+        (dolist (item items)
+          (setf (gethash (operation-authorization item) operations) item))
+        reply))))
+
+(defun cancel-authorizations (registry authorizations)
+  (unless (and (vectorp authorizations) (not (stringp authorizations))
+               (<= (length authorizations) +operation-limit+)
+               (every #'stringp authorizations))
+    (fail "invalid-command"))
+  (loop for authorization across authorizations
+        for operation = (gethash authorization (registry-operations registry))
+        when operation do
+          (if (operation-claimed operation)
+              (setf (operation-cancelled operation) t)
+              (remhash authorization (registry-operations registry))))
+  (obj))
+
+
+(defun refresh-batch (registry operation)
+  (when (and (operation-batch operation) (not (operation-cancelled operation)))
+    (let ((deadline (+ (broker-boot-seconds) +authorization-lifetime+)))
+      (maphash (lambda (authorization item)
+                 (declare (ignore authorization))
+                 (when (eq (operation-batch item) (operation-batch operation))
+                   (setf (operation-deadline item) deadline)))
+               (registry-operations registry)))))
 
 (defun check-operation (registry operation)
   (unless (and (not (operation-cancelled operation))
@@ -47,6 +108,7 @@
                                      (not (operation-cancelled item)))
                           (fail "cancelled"))
                         (setf (operation-claimed item) t)
+                        (refresh-batch registry item)
                         item))))
     (unwind-protect
          (progn
@@ -67,6 +129,7 @@
                                                    (+ seconds (broker-boot-seconds)))))
                    (obj))))))
       (with-registry (registry)
+        (refresh-batch registry operation)
         (remhash authorization (registry-operations registry))))))
 
 (defun lock-profiles (registry name)
@@ -89,6 +152,8 @@
     (with-registry (registry)
       (sweep registry)
       (cond ((equal command "prepare") (prepare-unlock registry (check-name name)))
+            ((equal command "prepare-all") (prepare-unlock-all registry (getv message "names")))
+            ((equal command "cancel") (cancel-authorizations registry (getv message "authorizations")))
             ((equal command "lock") (lock-profiles registry (and name (check-name name))))
             ((equal command "status")
              (obj "profiles"

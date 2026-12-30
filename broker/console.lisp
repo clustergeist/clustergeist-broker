@@ -3,8 +3,8 @@
 (defparameter *brokerctl-usage*
   "Usage: clustergeist-brokerctl COMMAND
   add NAME --definition FILE       Enroll a profile with a trusted definition
-  unlock NAME --duration TIME      Use a positive duration, e.g. 90s, 30m, 2h, 30d
-  unlock NAME --indefinite         Unlock until locked or restarted
+  unlock NAME|--all --duration TIME      Use a positive duration, e.g. 90s, 30m, 2h, 30d
+  unlock NAME|--all --indefinite         Unlock until locked or restarted
   status                           List profiles and remaining time
   lock NAME | lock --all           Cancel pending and active sessions
   remove NAME                      Lock and delete the local enrollment
@@ -97,21 +97,32 @@
   (check-name name)
   (let ((definition (read-definition-file definition-path)))
     (when (member name (profile-names) :test #'equal) (fail "duplicate-profile"))
+    ;; Profiles without the shared identity must be re-enrolled.
+    (unless (handler-case (progn (sb-posix:lstat (format nil "~A/.identity" *credential-root*)) t)
+              (sb-posix:syscall-error (e)
+                (if (= (sb-posix:syscall-errno e) sb-posix:enoent) nil (error e))))
+      (when (profile-names) (fail "re-enrollment-required")))
     (control-call (obj "command" "status"))
     (with-open-stream (tty (open-operator-tty))
-      (show-definition tty definition)
-      (let* ((origin (prompt-line tty "HTTPS origin: "))
-             (account (prompt-line tty "Account: "))
-             (ca (prompt-line tty "CA file (empty for system trust): "))
-             (metadata (profile-metadata name definition origin account (unless (equal ca "") ca))))
-        (show-target tty metadata)
-        (let ((secret (prompt-line tty (if (equal (definition-kind definition) "password-login")
-                                           "Password: " "Token: ") :secret t)))
-            (unwind-protect
-                 (let ((record (bind-secret metadata secret)))
-                   (when (equal (definition-kind definition) "static") (authenticate record definition))
-                   (publish-profile metadata (lambda (path) (encrypt-profile tty record path))))
-            (fill secret #\Null)))))
+      (unless (probe-file (format nil "~A/.identity" *credential-root*))
+        (initialize-global-identity tty))
+      (with-global-identity
+       tty
+       (lambda (identity)
+         (declare (ignore identity))
+         (show-definition tty definition)
+         (let* ((origin (prompt-line tty "HTTPS origin: "))
+                (account (prompt-line tty "Account: "))
+                (ca (prompt-line tty "CA file (empty for system trust): "))
+                (metadata (profile-metadata name definition origin account (unless (equal ca "") ca))))
+           (show-target tty metadata)
+           (let ((secret (prompt-line tty (if (equal (definition-kind definition) "password-login")
+                                              "Password: " "Token: ") :secret t)))
+             (unwind-protect
+                  (let ((record (bind-secret metadata secret)))
+                    (when (equal (definition-kind definition) "static") (authenticate record definition))
+                    (publish-profile metadata (lambda (path) (encrypt-profile-to-recipient record path))))
+               (fill secret #\Null)))))))
     (sb-posix:syslog (logior sb-posix:log-authpriv sb-posix:log-notice)
                      "clustergeist-brokerctl enrolled profile=~A" name)
     (format t "Added ~A (locked).~%" name)))
@@ -124,26 +135,140 @@
     (maphash (lambda (key value) (declare (ignore key)) (clear-secret value)) secrets)))
 
 (defun unlock-profile (name seconds)
-  ;; Prepare under the registry lock before prompting, so remove and prepare
-  ;; cannot race. No registry lock is held across the terminal prompt.
-  (multiple-value-bind (metadata path authorization)
-      (with-registry-update
-       (lambda ()
-         (values (stored-metadata name :verify t) (checked-profile-file name "age")
-                 (getv (control-call (obj "command" "prepare" "name" name)) "authorization"))))
-    (unless (and (stringp authorization) (<= 1 (length (utf8 authorization)) +authorization-limit+))
-      (fail "prepare-failed"))
-    (with-open-stream (tty (open-operator-tty))
-      (show-target tty metadata)
-      (let* ((record (run-age tty (list "-d" path))) (secret (getv record "secret")))
-        (unwind-protect
-             (progn
-               (check-fields metadata (stored-metadata name :verify t))
-                (check-record-binding record metadata)
-                (control-call (unlock-message record seconds authorization)))
-          (clear-secret secret)
-          (clear-body-secrets (getv record "bodySecrets"))))))
+  (require-global-identity)
+  (let ((file-fd nil))
+    (unwind-protect
+         (multiple-value-bind (metadata authorization)
+             (with-registry-update
+              (lambda ()
+                 (require-global-identity)
+                (let ((metadata (stored-metadata name :verify t)))
+                  (setf file-fd (sb-posix:open (checked-profile-file name "age")
+                                               (logior sb-posix:o-rdonly sb-posix:o-nofollow)))
+                  (values metadata (getv (control-call (obj "command" "prepare" "name" name)) "authorization")))))
+           (unless (and (stringp authorization) (<= 1 (length (utf8 authorization)) +authorization-limit+))
+             (fail "prepare-failed"))
+           (with-open-stream (tty (open-operator-tty))
+             (show-target tty metadata)
+             (with-global-identity
+              tty
+              (lambda (identity)
+                (let* ((record (decrypt-profile-with-identity identity file-fd))
+                       (secret (getv record "secret")))
+                  (unwind-protect
+                       (progn
+                         (check-identity-generation)
+                         (check-fields metadata (stored-metadata name :verify t))
+                         (check-record-binding record metadata)
+                         (control-call (unlock-message record seconds authorization)))
+                    (clear-secret secret)
+                    (clear-body-secrets (getv record "bodySecrets"))))))))
+      (when file-fd (sb-posix:close file-fd))))
   (format t "Unlocked ~A.~%" name))
+
+(defun check-captured-profile (item)
+  (let ((name (first item)))
+    (check-fields (second item) (stored-metadata name :verify t))
+    (unless (and (same-file-p (sb-posix:fstat (third item))
+                              (sb-posix:lstat (profile-directory name)))
+                 (same-file-p (sb-posix:fstat (fourth item))
+                              (sb-posix:lstat (checked-profile-file name "age"))))
+      (fail "binding-changed"))))
+
+(defun warn-uncertain-batch-preparation ()
+  (ignore-errors
+    (format *error-output* "Batch preparation uncertain: existing sessions may have been locked and reservations may remain until expiry, normally after 180 seconds.~%")))
+
+(defun unlock-all (seconds)
+  (let ((captured nil) (authorizations nil) (failed nil) (cleanup-failed nil))
+    (unwind-protect
+         (progn
+           (with-registry-update
+            (lambda ()
+              (let ((names (profile-names)))
+                (when (> (length names) +operation-limit+) (fail "busy"))
+                (when names (require-global-identity))
+                (dolist (name names)
+                  (let ((item (list name nil nil nil)))
+                    (push item captured)
+                    (setf (second item) (stored-metadata name :verify t)
+                          (third item) (sb-posix:open (profile-directory name)
+                                                     (logior sb-posix:o-directory sb-posix:o-nofollow))
+                          (fourth item) (sb-posix:open (checked-profile-file name "age")
+                                                      (logior sb-posix:o-rdonly sb-posix:o-nofollow)))))
+                (setf captured (nreverse captured)))))
+           (when captured
+             (with-open-stream (tty (open-operator-tty))
+               (dolist (item captured) (show-target tty (second item)))
+               (format tty "Existing sessions for these profiles will be replaced.~%")
+               (finish-output tty)
+               ;; Recheck the snapshot and reserve while updates are excluded.
+               (with-registry-update
+                (lambda ()
+                  (require-global-identity)
+                  (unless (equal (mapcar #'first captured) (profile-names))
+                    (fail "binding-changed"))
+                  (dolist (item captured) (check-captured-profile item))
+                   (let ((items (getv (handler-case
+                                         (control-call (obj "command" "prepare-all"
+                                                            "names" (coerce (mapcar #'first captured) 'vector)))
+                                       (error (condition)
+                                         ;; These daemon rejections occur before batch mutation.
+                                         (unless (and (typep condition 'broker-error)
+                                                      (member (broker-error-code condition)
+                                                              '("busy" "invalid-command") :test #'equal))
+                                           (warn-uncertain-batch-preparation))
+                                         (error condition)))
+                                      "authorizations")))
+                    (when (and (vectorp items) (not (stringp items)))
+                      (setf authorizations
+                            (coerce (loop for item across items
+                                          for token = (getv item "authorization")
+                                          when (and (stringp token)
+                                                    (<= 1 (length (utf8 token)) +authorization-limit+))
+                                            collect token)
+                                    'vector)))
+                    (unless (and (vectorp items) (not (stringp items))
+                                 (= (length items) (length captured))
+                                 (= (length authorizations) (length captured))
+                                 (loop for item across items for profile in captured
+                                       always (equal (getv item "name") (first profile)))
+                                 (= (length (remove-duplicates (coerce authorizations 'list) :test #'equal))
+                                    (length authorizations)))
+                       (warn-uncertain-batch-preparation)
+                       (fail "prepare-failed")))))
+               (with-global-identity
+                tty
+                (lambda (identity)
+                  (loop for item in captured for authorization across authorizations do
+                    (handler-case
+                        (let* ((name (first item))
+                               (metadata (second item))
+                               (record (decrypt-profile-with-identity identity (fourth item))))
+                          (unwind-protect
+                               (progn
+                                 (with-registry-update
+                                  (lambda ()
+                                    (check-identity-generation)
+                                    (check-captured-profile item)
+                                    (check-record-binding record metadata)))
+                                 (control-call (unlock-message record seconds authorization))
+                                 (format t "Unlocked ~A.~%" name))
+                            (clear-secret (getv record "secret"))
+                            (clear-body-secrets (getv record "bodySecrets"))))
+                      (error (condition)
+                        (setf failed t)
+                        (format *error-output* "~A: ~A~%" (first item) (public-error condition)))))))))
+           (when failed (fail "unlock-failed")))
+      (when (and authorizations (plusp (length authorizations)))
+        (handler-case (control-call (obj "command" "cancel" "authorizations" authorizations))
+          (error ()
+            (setf cleanup-failed t)
+            (ignore-errors (format *error-output* "Batch authorization cleanup uncertain.~%")))))
+      (dolist (item captured)
+        (when (fourth item) (sb-posix:close (fourth item)))
+        (when (third item) (sb-posix:close (third item)))))
+    (when cleanup-failed (fail "cleanup-uncertain"))))
 
 (defun show-status (profiles)
   (unless (and (vectorp profiles) (not (stringp profiles))) (fail "invalid-status"))
@@ -176,35 +301,33 @@
 (defun edit-body-secrets (profile operation &optional name)
   (check-name profile)
   (when name (check-name name))
+  (require-global-identity)
   (with-captured-profile
    profile
    (lambda (metadata directory-fd file-fd)
      (with-open-stream (tty (open-operator-tty))
        (show-target tty metadata)
-       (write-line "Decrypt the current record with its existing passphrase." tty)
-       (let* ((record (with-open-stream (ciphertext
-                                          (sb-sys:make-fd-stream (sb-posix:dup file-fd)
-                                                                 :input t :element-type '(unsigned-byte 8)))
-                        (run-age tty (list "-d") nil ciphertext)))
-              (credential (getv record "secret"))
-              (secrets (or (getv record "bodySecrets") (make-hash-table :test 'equal))))
-         (unwind-protect
-              (progn
-                (check-record-binding record metadata)
-                (if (eq operation :list)
-                    (format t "~{~A~%~}" (sort (loop for key being the hash-keys of secrets collect key) #'string<))
-                    (progn
-                      (update-body-secret secrets name operation
-                                          (lambda () (prompt-line tty "Body secret: " :secret t)))
-                      (setf (gethash "version" record) 1 (gethash "bodySecrets" record) secrets)
-                      (check-record-binding record metadata)
-                      (write-line "Choose a new encryption passphrase for the updated record." tty)
-                      (finish-output tty)
-                      (publish-record-update profile metadata directory-fd file-fd record
-                                             (lambda (data path) (encrypt-profile tty data path)))
-                      (format t "Updated ~A (locked).~%" profile))))
-          (clear-secret credential)
-          (clear-body-secrets secrets)))))))
+       (with-global-identity
+        tty
+        (lambda (identity)
+          (let* ((record (decrypt-profile-with-identity identity file-fd))
+                 (credential (getv record "secret"))
+                 (secrets (or (getv record "bodySecrets") (make-hash-table :test 'equal))))
+            (unwind-protect
+                 (progn
+                   (check-record-binding record metadata)
+                   (if (eq operation :list)
+                       (format t "~{~A~%~}" (sort (loop for key being the hash-keys of secrets collect key) #'string<))
+                       (progn
+                         (update-body-secret secrets name operation
+                                             (lambda () (prompt-line tty "Body secret: " :secret t)))
+                         (setf (gethash "version" record) 1 (gethash "bodySecrets" record) secrets)
+                         (check-record-binding record metadata)
+                         (publish-record-update profile metadata directory-fd file-fd record
+                                                #'encrypt-profile-to-recipient)
+                         (format t "Updated ~A (locked).~%" profile))))
+              (clear-secret credential)
+              (clear-body-secrets secrets)))))))))
 
 (defun run-console (args)
   (let ((command (first args)) (name (second args)))
@@ -212,7 +335,10 @@
           ((and (equal command "add") (= 4 (length args)) (equal (third args) "--definition"))
            (enroll-profile name (fourth args)))
           ((equal command "unlock")
-           (unlock-profile (check-name name) (parse-lifetime (cddr args))))
+           (let ((seconds (parse-lifetime (cddr args))))
+             (if (equal name "--all")
+                 (unlock-all seconds)
+                 (unlock-profile (check-name name) seconds))))
           ((and (equal command "secret-list") (= 2 (length args)))
            (edit-body-secrets name :list))
           ((and (member command '("secret-add" "secret-replace" "secret-remove") :test #'equal)
