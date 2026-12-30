@@ -90,6 +90,11 @@
                    '("Content-Type: text/html; charset=utf-8" "Digest: fixture")))
           ((string= target "/protected/broken")
            (values "500 Internal Server Error" (bytes "invalid")))
+          ((string= target "/echo-credential")
+           (let ((credential (subseq (cdr (assoc "X-Grant" (wire-headers wire) :test #'string-equal)) 4)))
+             (values "403 Forbidden" (bytes (format nil "{\"detail\":\"denied ~A\"}" credential))
+                     (list "Content-Type: application/json" "ETag: stale"
+                           (format nil "Location: /retry?key=~A" credential)))))
           ((string= target "/secret-echo")
            (values "200 OK" (wire-body wire) '("Content-Type: application/json")))
           ((string= target "/broken")

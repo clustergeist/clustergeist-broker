@@ -27,6 +27,7 @@ check-package: all
 
 benchmark:
 	BROKER_BENCHMARK=1 $(SBCL) --script tests/broker-daemon.lisp
+	sh tests/benchmark-filter.sh
 
 clean:
 	rm -f $(PROGRAMS)

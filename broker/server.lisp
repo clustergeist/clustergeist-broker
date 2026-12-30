@@ -17,8 +17,6 @@
                      (nth-value 1 (gethash "bodySecrets" message))))
       (fail "invalid-request"))
     (check-request method target headers body (definition-header-keys definition))
-    (when (getv (definition-filter definition) "requireJsonPrefixes")
-      (unless (strict-path-p target) (fail "invalid-request")))
     (call-with-capacity
      registry origin
      (lambda ()
@@ -28,22 +26,34 @@
             (when present
               (check-injection-headers headers definition)
               (setf body (inject-body-secrets body references (getv record "bodySecrets")))))
-           (multiple-value-bind (auth) (session-headers-for-call registry name session)
-           (funcall *check-transfer*)
-           (multiple-value-bind (status fields bytes)
-               (funcall (registry-exchange registry) origin (getv record "ca")
-                        method target headers body auth)
-             ;; A late 401 for an older token must not invalidate a newer token.
-             (when (and (= status 401) (renewable-p session))
-               (with-registry (registry)
-                 (active-session registry name session)
-                 (when (eq auth (session-headers session)) (setf (session-headers session) nil))))
-             (multiple-value-bind (safe-fields safe-bytes filtered)
-                  (filter-response definition target fields bytes)
-               (let ((reply (obj "status" status "headers" (wire-headers safe-fields)
-                                 "filtered" (if filtered t :false))))
-                 (with-registry (registry) (active-session registry name session))
-                 (values reply safe-bytes))))))))))
+          (multiple-value-bind (auth bare-token) (session-headers-for-call registry name session)
+            (funcall *check-transfer*)
+            (multiple-value-bind (status fields bytes)
+                (funcall (registry-exchange registry) origin (getv record "ca")
+                         method target headers body auth)
+              ;; A late 401 for an older token must not invalidate a newer token.
+              (when (and (= status 401) (renewable-p session))
+                (with-registry (registry)
+                  (active-session registry name session)
+                  (when (eq auth (session-headers session)) (setf (session-headers session) nil))))
+              (let ((comparison-values (list (getv record "secret") bare-token)))
+                (when (getv record "bodySecrets")
+                  (maphash (lambda (key value) (declare (ignore key)) (push value comparison-values))
+                           (getv record "bodySecrets")))
+                (multiple-value-bind (safe-fields safe-bytes filtered)
+                    (filter-response definition fields bytes comparison-values)
+                  (let ((reply
+                          (handler-case
+                              (let ((reply (obj "status" status "headers" (wire-headers safe-fields)
+                                                "filtered" (if filtered t :false))))
+                                ;; Validate the full reply before returning it to the socket writer.
+                                (when (or (> (length safe-bytes) +wire-body-limit+)
+                                          (> (length (utf8 (encode-json reply))) +wire-metadata-limit+))
+                                  (fail "filter_failed"))
+                                reply)
+                            (error () (fail "filter_failed")))))
+                    (with-registry (registry) (active-session registry name session))
+                    (values reply safe-bytes)))))))))))
 
 (defun public-error (error)
   ;; Never serialize a Lisp condition, upstream diagnostic or user-supplied text.

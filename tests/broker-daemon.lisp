@@ -7,26 +7,24 @@
 (defun fixture-credential (name)
   (format nil "synthetic-~A-~A" name (sb-posix:getpid)))
 
-(defun fixture-definition (drop &optional prefixes)
-  (let ((data (obj "version" 2 "label" "fixture"
-                   "credential" (obj "kind" "static" "expiry" "none")
-                   "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
-                                     (obj "header" "X-Actor" "value" "{account}"))
-                   "response" (obj "dropHeaders" #("Authorization" "Set-Cookie" "X-Grant" "X-Actor")
-                                    "filter" (obj "requireJson" #("/issue" "/broken" "/malformed" "/secret-echo")
-                                                 "drop" (if drop (vector drop) #()))))))
-    (when prefixes
-      (setf (gethash "requireJsonPrefixes" (getv data "response" "filter")) prefixes))
-    (parse-definition (encode-json data))))
+(defun fixture-definition (drop)
+  (parse-definition
+   (encode-json
+    (obj "version" 3 "label" "fixture"
+         "credential" (obj "kind" "static" "expiry" "none")
+         "inject" (vector (obj "header" "X-Grant" "value" "Key {secret}")
+                          (obj "header" "X-Actor" "value" "{account}"))
+         "response" (obj "dropHeaders" #("Authorization" "Set-Cookie" "X-Grant" "X-Actor")
+                         "redactJson" (if drop (vector drop) #()))))))
 
 (defun fixture-prepare (control name)
   (let ((reply (call-socket control (obj "command" "prepare" "name" name) nil)))
     (assert (stringp (getv reply "authorization")))
     (getv reply "authorization")))
 
-(defun fixture-unlock (control fixture name &key (seconds 60) drop prefixes
-                                              (authorization (fixture-prepare control name)))
-  (let* ((metadata (profile-metadata name (fixture-definition drop prefixes)
+(defun fixture-unlock (control fixture name &key (seconds 60) drop
+                                               (authorization (fixture-prepare control name)))
+  (let* ((metadata (profile-metadata name (fixture-definition drop)
                                      (fixture:origin fixture) "test" (fixture:certificate fixture)))
          (record (bind-secret metadata (fixture-credential name))))
     (setf (gethash "version" record) 1
@@ -89,20 +87,20 @@
       (declare (ignore fields))
       (assert (= status 200))
       (assert filtered)
-      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}, \"x\": 1 }")))
+      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}, \"x\": 1 }")))
     (let ((wire (first (fixture:history fixture))))
       (assert (equal "application/json" (cdr (assoc "Content-Type" (fixture:wire-headers wire)
                                                    :test #'string-equal))))
       (assert (equal (text (fixture:wire-body wire))
                      "{ \"bmc\": {\"password\":\"synthetic-password\"}, \"x\": 1 }")))
-    ;; A different response policy leaves an echo visible to the caller.
+    ;; Stored body secrets are also protected when no selector covers the field.
     (multiple-value-bind (status fields bytes filtered)
         (request socket "test" "POST" "/secret-echo" :headers headers :body body
                  :body-secrets '(("/bmc/password" . "bmc")))
       (declare (ignore fields))
       (assert (= status 200))
-      (assert (not filtered))
-      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"synthetic-password\"}, \"x\": 1 }")))))
+      (assert filtered)
+      (assert (equal (text bytes) "{ \"bmc\": {\"password\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}, \"x\": 1 }")))))
 (defun verify-boundaries (fixture socket)
   (let ((before (fixture:history fixture)))
     (expect-rejection (request socket "test" "GET" "https://example.invalid/"))
@@ -145,39 +143,36 @@
                (assert (equal (text body) expected-body))
                (assert (assoc "X-Unknown" headers :test #'string-equal))
                (assert (eq changed (null (assoc "Digest" headers :test #'string-equal))))))))
-    (check other "second" "/issue" 200 "{\"result\":{\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"id\":7},\"owner\":\"sam\"}" t)
-    (check other "second" "/issue?status=403" 403 "{\"result\":{\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"id\":7},\"owner\":\"sam\"}" t)
-    (check other "second" "/document" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"sam\"}" nil)
-    (check fixture "test" "/issue" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}" t))
+    (check other "second" "/issue" 200 "{\"result\":{\"token\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/issue?status=403" 403 "{\"result\":{\"token\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"id\":7},\"owner\":\"sam\"}" t)
+    (check other "second" "/document" 200 "{\"result\":{\"token\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"id\":7},\"owner\":\"sam\"}" t)
+    (check fixture "test" "/issue" 200 "{\"result\":{\"token\":\"new\",\"id\":7},\"owner\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}" t))
+  ;; A 403 is still a successful exchange. Inspect body and redirect alike.
+  (multiple-value-bind (status headers body filtered) (request socket "test" "GET" "/echo-credential")
+    (assert (= status 403))
+    (assert filtered)
+    (assert (equal (text body) "{\"detail\":\"denied __REDACTED_BY_CLUSTERGEIST_BROKER__\"}"))
+    (assert (equal (cdr (assoc "Location" headers :test #'string-equal))
+                   "/retry?key=__REDACTED_BY_CLUSTERGEIST_BROKER__"))
+    (assert (not (assoc "ETag" headers :test #'string-equal))))
   (assert (equal "filter_failed" (expect-rejection (request socket "test" "GET" "/broken"))))
-  (dolist (body '("{\"a\":1,\"a\":2}" "{\"a\":"))
-    (assert (equal "filter_failed"
-                   (expect-rejection (request socket "test" "POST" "/malformed" :body (utf8 body)))))))
+  (assert (equal "filter_failed"
+                 (expect-rejection (request socket "test" "POST" "/malformed" :body (utf8 "{\"a\":"))))))
+
 (defun verify-prefix-policy (fixture control socket)
-  (fixture-unlock control fixture "prefix" :drop #("owner") :prefixes #("/protected"))
-  (dolist (target '("/protected/name" "/protected/name?status=403"))
+  (fixture-unlock control fixture "prefix" :drop #("owner"))
+  (dolist (target '("/protected/name" "/protected/name?status=403" "/%69ssue"))
     (multiple-value-bind (status headers body filtered) (request socket "prefix" "GET" target)
       (assert (= status (if (search "status=403" target) 403 200)))
       (assert filtered)
-      (assert (equal (text body) "{\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}"))
+      (assert (equal (text body) "{\"owner\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}"))
       (assert (not (assoc "Digest" headers :test #'string-equal)))
       (assert (equal target (fixture:wire-target (first (fixture:history fixture)))))))
   (multiple-value-bind (status headers body filtered) (request socket "prefix" "GET" "/boot/node1")
     (declare (ignore headers))
     (assert (= 200 status))
     (assert (not filtered))
-    (assert (equal "boot script" (text body))))
-  (assert (equal "filter_failed" (expect-rejection (request socket "prefix" "GET" "/protected/broken"))))
-  (let ((before (length (fixture:history fixture))))
-    (assert (equal "invalid-request" (expect-rejection (request socket "prefix" "GET" "/protected%2fname"))))
-    (assert (= before (length (fixture:history fixture)))))
-  ;; An exact-only profile still decodes the path for inspection but forwards it unchanged.
-  (multiple-value-bind (status headers body filtered) (request socket "test" "GET" "/%69ssue")
-    (declare (ignore headers))
-    (assert (= 200 status))
-    (assert filtered)
-    (assert (equal (text body) "{\"owner\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}"))
-    (assert (equal "/%69ssue" (fixture:wire-target (first (fixture:history fixture)))))))
+    (assert (equal "boot script" (text body)))))
 
 (defun verify-concurrency (fixture other socket control)
   ;; Hold six writes upstream, filling that origin's capacity without relying on sleeps.

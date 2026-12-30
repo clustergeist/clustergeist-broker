@@ -3,60 +3,82 @@
 (defun test-filter ()
   (test-body-secret-injection)
   (test-body-secret-headers)
-  (flet ((reject (filter)
-           (assert (equal "invalid-definition"
-                          (handler-case (progn (validate-filter filter) nil)
-                            (broker-error (e) (broker-error-code e)))))))
-    (dolist (filter (list (obj) (obj "requireJson" t "drop" #(#()))
-                          (obj "requireJson" t "drop" #(#(:null)))
-                          (obj "requireJson" t "drop" #(#(1)))
-                          (obj "requireJson" :false "drop" #(#("x")))
-                          (obj "requireJson" #("/x?y") "drop" #())
-                          (obj "requireJson" t "drop" #() "shapes" #())))
-      (reject filter)))
-  (let* ((filter (validate-filter
-                  (obj "requireJson" t
-                       "drop" #(#("config" "bmcsetup" :null "password")
-                                #("rows" :null "nested" :null "token") #("token")))))
-         (input (format nil "~%{ \"config\":{\"bmcsetup\":{\"a\":{\"password\":\"secret\",\"password_set\":true,\"Password\":\"public\"}}},\"rows\":[{\"nested\":[{\"token\":null,\"other\":1e+2}]}],\"token\":{\"nested\":\"secret\"} }~%"))
-         (expected (format nil "~%{ \"config\":{\"bmcsetup\":{\"a\":{\"password\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"password_set\":true,\"Password\":\"public\"}}},\"rows\":[{\"nested\":[{\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"other\":1e+2}]}],\"token\":\"[REDACTED BY CLUSTERGEIST BROKER]\" }~%")))
-    (multiple-value-bind (result changed) (filter-json input filter)
-      (assert changed)
-      (assert (equal result expected)))
-    (multiple-value-bind (result changed) (filter-json "{\"rows\":3}" filter)
-      (assert (not changed))
-      (assert (equal result "{\"rows\":3}"))))
-  (let ((filter (validate-filter (obj "requireJson" t "drop" #(#("a" "secret") #("a") #("a"))))))
-    (multiple-value-bind (result changed) (filter-json "{\"a\":{\"secret\":\"private\"},\"b\":true}" filter)
-      (assert changed)
-      (assert (equal result "{\"a\":\"[REDACTED BY CLUSTERGEIST BROKER]\",\"b\":true}"))))
-  (let* ((filter (validate-filter (obj "requireJson" t "drop" #(#("secret")))))
-         (input "{\"é\":0,\"secret\":1}")
-         (expected "{\"é\":0,\"secret\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}")
-         (size (length (utf8 expected))))
-    (assert (equal expected (filter-json input filter :limit size)))
-    (assert (equal "filter_failed"
-                   (handler-case (progn (filter-json input filter :limit (1- size)) nil)
-                     (broker-error (e) (broker-error-code e))))))
-  (let ((filter (validate-filter (obj "requireJson" t "drop" #(#("a") #("a" :null "secret")))))
-        (expected "{\"a\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}"))
-    ;; Nested matches do not consume the limit when their parent is redacted.
-    (assert (equal expected
-                   (filter-json "{\"a\":[{\"secret\":1},{\"secret\":2}]}" filter
-                                :limit (length (utf8 expected))))))
-  (let ((filter (validate-filter (obj "requireJson" t "drop" #(#("secret"))))))
-    (multiple-value-bind (result changed)
-        (filter-json "{ \"before\":\"é\\u00e9\", \"sec\\u0072et\" : false, \"after\":\"雪\" }" filter)
-      (assert changed)
-      (assert (equalp (utf8 result)
-                      (utf8 "{ \"before\":\"é\\u00e9\", \"sec\\u0072et\" : \"[REDACTED BY CLUSTERGEIST BROKER]\", \"after\":\"雪\" }"))))
-    (multiple-value-bind (result changed)
-        (filter-json "{\"secret\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}" filter)
-      (assert changed)
-      (assert (equal result "{\"secret\":\"[REDACTED BY CLUSTERGEIST BROKER]\"}")))
-    (assert (handler-case (progn (filter-json "{\"secret\":1,\"sec\\u0072et\":2}" filter) nil)
-              (broker-error () t)))))
+  (test-response-line-accounting)
+  (labels ((definition (response)
+             (parse-definition
+              (encode-json (obj "version" 3 "label" "test"
+                                "credential" (obj "kind" "static" "expiry" "none")
+                                "inject" (vector (obj "header" "Authorization" "value" "Bearer {secret}"))
+                                "response" response))))
+           (check (response input expected &key (fields nil) (secrets nil) (filtered t) expected-fields)
+             (multiple-value-bind (out body changed)
+                 (filter-response (definition response) fields (utf8 input) secrets)
+               (assert (equal expected (text body)))
+               (assert (eql filtered changed))
+               (when expected-fields (assert (equal expected-fields out)))))
+           (reject (response input &key fields secrets)
+             (assert (equal "filter_failed"
+                            (handler-case
+                                (progn (filter-response (definition response) fields (utf8 input) secrets) nil)
+                              (broker-error (e) (broker-error-code e)))))))
+    ;; Structural selectors, wildcard array steps, Unicode escapes and source preservation.
+    (check (obj "redactJson" #(#("rows" :null "secret") #("config")))
+           " {\"rows\":[{\"sec\\u0072et\":false,\"public\":1e+2}],\"config\":{\"x\":1},\"other\":null} "
+           " {\"rows\":[{\"sec\\u0072et\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"public\":1e+2}],\"config\":{\"x\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"},\"other\":null} ")
+    (check (obj "redactJson" #(#("missing"))) "{\"a\":1}" "{\"a\":1}" :filtered nil)
+    ;; Values captured in issued-token fields also mask echoes elsewhere and in headers.
+    (check (obj "issuedTokens" #(#("token")))
+           "{\"token\":\"abcXYZ\",\"echo\":\"before abcXYZ after\"}"
+           "{\"token\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"echo\":\"before __REDACTED_BY_CLUSTERGEIST_BROKER__ after\"}"
+           :fields '(("Location" . "/abcXYZ"))
+           :expected-fields '(("Location" . "/__REDACTED_BY_CLUSTERGEIST_BROKER__")))
+    ;; Decode JSON and URL encodings once while retaining unrelated original bytes.
+    (check (obj) "{\"x\":\"prefix s\\u0065cret %73ecret s%65cret suffix\"}"
+           "{\"x\":\"prefix __REDACTED_BY_CLUSTERGEIST_BROKER__ __REDACTED_BY_CLUSTERGEIST_BROKER__ __REDACTED_BY_CLUSTERGEIST_BROKER__ suffix\"}"
+           :secrets '("secret"))
+    (check (obj "redactHeaders" #("X-Private") "dropHeaders" #("X-Drop")) "{}" "{}"
+           :fields '(("x-private" . "value") ("X-Drop" . "gone") ("Other" . "ok"))
+           :expected-fields '(("x-private" . "__REDACTED_BY_CLUSTERGEIST_BROKER__") ("Other" . "ok")))
+    (check (obj "editPlainText" t) "hello secret!" "hello __REDACTED_BY_CLUSTERGEIST_BROKER__!"
+           :fields '(("Content-Type" . "text/plain; charset=utf-8") ("ETag" . "tag"))
+           :secrets '("secret") :expected-fields '(("Content-Type" . "text/plain; charset=utf-8")))
+    (check (obj "redactLines" (vector (obj "prefix" "Password: ")))
+           (format nil "ok~%Password: private~%end")
+           (format nil "ok~%Password: __REDACTED_BY_CLUSTERGEIST_BROKER__~%end"))
+    ;; Every decoded-equal key is visited, not discarded by object decoding.
+    (check (obj "redactJson" #(#("x"))) "{\"x\":1,\"\\u0078\":2}"
+           "{\"x\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\",\"\\u0078\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}")
+    ;; A JSON content type makes even a non-JSON-looking body a candidate.
+    (reject (obj "redactJson" #(#("x"))) "not JSON"
+            :fields '(("Content-Type" . "text/plain") ("content-type" . "application/json")))
+    (check (obj "redactJson" #(#("x"))) "- unavailable" "- unavailable" :filtered nil)
+    (dolist (input '("trueish" "123abc"))
+      (reject (obj "redactJson" #(#("x"))) input))
+    (check (obj "editPlainText" t) "a+b s%65cret" "__REDACTED_BY_CLUSTERGEIST_BROKER__ __REDACTED_BY_CLUSTERGEIST_BROKER__"
+           :fields '(("Content-Type" . "text/plain")) :secrets '("a b" "secret"))
+    (reject (obj "redactLines" (vector (obj "prefix" "secret")))
+            "secret value" :secrets '("secret"))
+    (reject (obj) "binary secret" :secrets '("secret"))))
 
+(defun test-response-line-accounting ()
+  (let* ((input (format nil "~{~A~}" (loop repeat 1000 collect (format nil "PASS=~%"))))
+         (spans (response-string-spans input))
+         (reservations nil))
+    (multiple-value-bind (private lines)
+        (response-line-ranges input spans '("PASS=") (lambda (amount) (push amount reservations)))
+      (assert (null private))
+      (assert (= 1000 (length lines)))
+      (assert (= 1000 (length reservations)))
+      (assert (every (lambda (amount) (= 64 amount)) reservations)))
+    ;; A denied reservation must stop before the corresponding span is read.
+    (let ((calls 0) (short-spans (subseq spans 0 18)))
+      (assert (eq :budget-exhausted
+                  (catch 'budget-exhausted
+                    (response-line-ranges input short-spans '("PASS=")
+                                          (lambda (amount)
+                                            (assert (= 64 amount))
+                                            (when (> (incf calls) 3) (throw 'budget-exhausted :budget-exhausted)))))))
+      (assert (= 4 calls)))))
 (defun test-body-secret-injection ()
   (let* ((secrets (obj "rack" (format nil "a~%\"雪")))
          (ref (lambda (path) (obj "pointer" path "secret" "rack")))

@@ -1,19 +1,5 @@
 (in-package #:clustergeist-broker)
 
-(defun inspection-path (target)
-  ;; Decode for policy selection only, never for dispatch.
-  (let ((end (or (position #\? target) (length target))))
-    (string-downcase
-     (with-output-to-string (out)
-       (loop for i from 0 below end for c = (char target i)
-             do (if (and (char= c #\%) (< (+ i 2) end)
-                         (digit-char-p (char target (1+ i)) 16)
-                         (digit-char-p (char target (+ i 2)) 16))
-                    (progn (write-char (code-char (parse-integer target :start (1+ i) :end (+ i 3)
-                                                                :radix 16)) out)
-                           (incf i 2))
-                    (write-char c out)))))))
-
 (defun json-content-type-p (headers)
   ;; Deliberately accept only an unambiguous subset of media type parameters.
   (let ((values (loop for (name . value) in headers
@@ -127,28 +113,3 @@
                       (setf position (second span)))
                     (write-string source out :start position))))))
     (error () (fail "invalid-request"))))
-
-(defun filter-response (definition target headers body)
-  "Apply the author's response policy before forwarding bytes."
-  (let* ((out (remove-if (lambda (header)
-                           (member (string-downcase (car header))
-                                   (definition-drop-headers definition) :test #'equal))
-                         headers))
-         (filtered (/= (length out) (length headers)))
-         (filter (definition-filter definition)))
-    (when (and (plusp (length body)) filter (json-required-p filter target))
-      (unless (json-content-type-p headers) (fail "filter_failed"))
-      (when (some (lambda (header)
-                    (and (string-equal (car header) "Content-Encoding")
-                         (not (string-equal (cdr header) "identity")))) headers)
-        (fail "filter_failed"))
-    (multiple-value-bind (redacted changed)
-        (handler-case (filter-json (text body) filter)
-          (error () (fail "filter_failed")))
-      (when changed
-        (setf body (utf8 redacted) filtered t
-              out (remove-if (lambda (header)
-                               (member (car header) '("Content-Length" "Digest" "Content-Digest"
-                                                      "Repr-Digest" "Content-MD5" "ETag" "Last-Modified") :test #'string-equal))
-                             out)))))
-    (values out body filtered)))

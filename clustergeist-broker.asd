@@ -20,8 +20,8 @@
   :depends-on ("clustergeist-broker")
   :serial t :pathname "tests/"
   :components ((:file "wire") (:file "transport") (:file "filter") (:file "auth") (:file "console")
-               (:file "sessions"))
+               (:file "sessions") (:file "response-security"))
   :perform (asdf:test-op (op system)
-             (dolist (suite '(test-wire test-transport test-filter test-auth test-console test-sessions))
+             (dolist (suite '(test-wire test-transport test-filter test-auth test-console test-sessions test-response-security))
                (format t "~&Running ~A~%" suite)
                (uiop:symbol-call :clustergeist-broker suite))))

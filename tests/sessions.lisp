@@ -3,7 +3,7 @@
 (defun session-test-definition (kind)
   (parse-definition
    (if (equal kind "static")
-        "{\"version\":2,\"label\":\"test\",\"credential\":{\"kind\":\"static\",\"expiry\":\"none\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}"
+        "{\"version\":3,\"label\":\"test\",\"credential\":{\"kind\":\"static\",\"expiry\":\"none\"},\"inject\":[{\"header\":\"Authorization\",\"value\":\"Bearer {secret}\"}]}"
       (encode-json (auth-spec nil)))))
 
 (defun session-test-record (name kind origin account secret)
@@ -113,6 +113,8 @@
   (test-unlock-authorizations)
   (test-injection-before-renewal)
   (test-prefix-validation-before-renewal)
+  (test-response-frame-overflow)
+  (test-response-serialization-failure)
   (let* ((record (session-test-record "lab" "password-login" "https://test.invalid"
                                       "fixture" "fixture-password"))
          (message (obj "profile" "lab" "method" "PUT" "target" "/example" "headers" #()))
@@ -128,8 +130,9 @@
              (exchange (&rest args)
                (declare (ignore args))
                (with-registry (registry) (incf writes))
-               (when write-hook (funcall write-hook))
-               (values status nil (utf8 (if write-hook (format nil "fixture-~D" logins) "{}"))))
+               (let ((hook write-hook) (token (format nil "fixture-~D" logins)))
+                 (when hook (funcall hook))
+                 (values status nil (utf8 (if hook (encode-json token) "{}")))))
              (control (&rest args) (control-command registry (apply #'obj args)))
              (prepare () (getv (control "command" "prepare" "name" "lab") "authorization"))
              (unlock (&optional (seconds 7200) (authorization (prepare)))
@@ -183,7 +186,10 @@
       (setf status 401 write-hook (lambda ()
                                   (setf (session-expiry (current)) 0 write-hook nil)
                                   (session-headers-for-call registry "lab" (current))))
-      (assert (= 401 (send)))
+      (multiple-value-bind (reply body) (forward-request registry message (utf8 "change"))
+        (assert (= 401 (getv reply "status")))
+        (assert (eq t (getv reply "filtered")))
+        (assert (equal "\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"" (text body))))
       (assert (session-headers (current)))
       (setf status 200 write-hook (constantly nil))
       (assert (= 200 (send)))
@@ -244,37 +250,85 @@
     (assert (and (= logins 2) (= exchanges 1)))))
 
 (defun test-prefix-validation-before-renewal ()
+  ;; Filtering is independent of target spelling; transport-invalid targets still fail.
   (let* ((spec (auth-spec nil))
-         (filter (getv spec "response" "filter"))
-         (definition (progn (setf (gethash "requireJsonPrefixes" filter) #("/protected"))
+         (response (getv spec "response"))
+         (definition (progn (setf (gethash "redactJson" response) #(#("result")))
                             (parse-definition (encode-json spec))))
          (record (bind-secret (profile-metadata "lab" definition "https://test.invalid" "fixture" nil)
                               "fixture-password"))
          (registry (make-registry))
-         (calls 0)
-         (token (auth-test-jwt (+ (get-universal-time) 3600))))
+         (targets nil))
     (labels ((exchange (origin ca method target fields body auth)
-               (declare (ignore origin ca method target fields body auth))
-               (incf calls)
-               (values 200 nil (utf8 (encode-json (obj "result" token)))))
-             (login (profile def) (authenticate profile def #'exchange)))
+               (declare (ignore origin ca method fields body auth))
+               (push target targets)
+               (values 200 nil (utf8 "{\"result\":\"unknown-secret\"}")))
+             (login (profile def)
+               (values (injection-headers def (getv profile "account") "fixture-token")
+                       (+ (get-universal-time) 3600) "fixture-token")))
       (setf (registry-login registry) #'login (registry-exchange registry) #'exchange)
       (let ((authorization (getv (control-command registry (obj "command" "prepare" "name" "lab")) "authorization")))
         (control-command registry (obj "command" "unlock" "authorization" authorization
                                        "seconds" :null "record" record)))
-      (setf calls 0 (session-expiry (active-session registry "lab")) 0)
-      (dolist (target '("/protected%2fname" "/protected//name" "/protected/../name"
-                        "/." "/.." "/./other" "/../other" "/other/." "/other/.."
-                        "/other/./name" "/other/../name" "/other;param" "/other\\name"
-                        "/other/%" "/other/%2" "/other/%GG" "/other/%252e"))
-        (assert (equal "invalid-request"
+      (dolist (target '("/protected/name?x=%2f" "/protected%2fname" "/rack%201" "/a/../b"))
+        (multiple-value-bind (reply body)
+            (forward-request registry (obj "profile" "lab" "method" "GET" "target" target "headers" #()) (utf8 ""))
+          (assert (= 200 (getv reply "status")))
+          (assert (eq t (getv reply "filtered")))
+          (assert (equal "{\"result\":\"__REDACTED_BY_CLUSTERGEIST_BROKER__\"}" (text body)))
+          (assert (equal target (first targets)))))
+      (let ((count (length targets)))
+        (dolist (target '("//host" "/path#fragment"))
+          (assert (equal "invalid-request"
+                         (handler-case
+                             (progn (forward-request registry (obj "profile" "lab" "method" "GET"
+                                                                    "target" target "headers" #())
+                                                     (utf8 "")) nil)
+                           (broker-error (e) (broker-error-code e)))))
+          (assert (= count (length targets))))))))
+
+(defun test-response-frame-overflow ()
+  ;; A completed write can have an unknown outcome when its reply is too large.
+  (let* ((registry (make-registry))
+         (record (session-test-record "lab" "static" "https://test.invalid" "fixture" "fixture-secret"))
+         (calls 0)
+         (authorization (getv (control-command registry (obj "command" "prepare" "name" "lab")) "authorization")))
+    (control-command registry (obj "command" "unlock" "authorization" authorization
+                                   "seconds" :null "record" record))
+    (setf (registry-exchange registry)
+          (lambda (&rest args)
+            (declare (ignore args))
+            (incf calls)
+            (values 200 (list (cons "X-Large" (make-string 65536 :initial-element #\x))) (utf8 "{}"))))
+    (dolist (method '("PUT" "GET"))
+      (let ((before calls))
+        (assert (equal "filter_failed"
                        (handler-case
-                           (progn (forward-request registry (obj "profile" "lab" "method" "GET"
-                                                                  "target" target "headers" #())
-                                                   (utf8 "")) nil)
+                           (progn (forward-request registry
+                                                   (obj "profile" "lab" "method" method
+                                                        "target" "/" "headers" #())
+                                                   (utf8 ""))
+                                  nil)
                          (broker-error (e) (broker-error-code e)))))
-        (assert (zerop calls)))
-      (assert (= 200 (getv (forward-request registry (obj "profile" "lab" "method" "GET"
-                                                           "target" "/protected/name?x=%2f" "headers" #())
-                                            (utf8 "")) "status")))
-      (assert (= 2 calls)))))
+        (assert (= (1+ before) calls))))))
+
+(defun test-response-serialization-failure ()
+  (let* ((registry (make-registry))
+         (record (session-test-record "lab" "static" "https://test.invalid" "fixture" "fixture-secret"))
+         (calls 0)
+         (authorization (getv (control-command registry (obj "command" "prepare" "name" "lab")) "authorization")))
+    (control-command registry (obj "command" "unlock" "authorization" authorization
+                                   "seconds" :null "record" record))
+    (setf (registry-exchange registry)
+          (lambda (&rest args)
+            (declare (ignore args))
+            (incf calls)
+            (values 401/2 nil (utf8 "{}"))))
+    (assert (equal "filter_failed"
+                   (handler-case
+                       (progn (forward-request registry
+                                               (obj "profile" "lab" "method" "PUT" "target" "/" "headers" #())
+                                               (utf8 ""))
+                              nil)
+                     (broker-error (e) (broker-error-code e)))))
+    (assert (= 1 calls))))

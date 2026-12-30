@@ -6,7 +6,7 @@ To set up a host, start with “Install the service”. If your operator already
 
 * API compatibility
 
-Choose a [[file:DEFINITIONS.md][version 2 profile definition]] for the API you run. This JSON file describes how to authenticate and which response data to withhold. Check it against your API version, especially after changes to login routes, token issuance or response fields.
+Choose a [[file:DEFINITIONS.md][version 3 profile definition]] for the API you run. This JSON file describes how to authenticate and which response data to withhold. Check it against your API version, especially after changes to login routes, token issuance or response fields.
 
 - ~static~: supply a token at enrollment. For a JWT, you can enable local expiry based on the unverified ~exp~ claim. The server authenticates the token.
 - ~password-login~: supply a password for a JSON login that returns a JWT. The broker logs in at unlock and again on the next request after expiry or an API 401. A 403 does not trigger renewal. The broker never replays the request.
@@ -35,9 +35,9 @@ On a new installation expect a profile table with no rows. Start a new login ses
 
 * Enroll and unlock a profile
 
-*Every process with the authorized UID and socket access can use every unlocked profile.* For read-only access, provision a read-only account on the server. Denying a response in the definition does not prevent the request from reaching the server.
+*Every process with the authorized UID and socket access can use every unlocked profile.* For read-only access, provision a read-only account on the server. Response filtering cannot prevent the request from reaching the server or undo its effects.
 
-Get the definition from the API client author or adapt the [[file:DEFINITIONS.md][Bearer token example]]. Review the login destination, header templates, credential issuance paths and private fields. Without explicit drop rules, a new token in a JSON field named ~token~ can reach the client.
+Get the definition from the API client author or adapt the [[file:DEFINITIONS.md][Bearer token example]]. Review the login destination, header templates, credential issuance fields and private fields. A newly issued token needs an ~issuedTokens~ selector. Response filtering also compares known credentials, but cannot guarantee secrecy for unknown values or unsupported formats.
 
 Work as root on a separate trusted terminal with ~/usr/local/bin~ on ~PATH~. Replace ~./profile.json~ with your reviewed file (at most 16 KiB). The example names the profile ~lab~.
 
@@ -80,7 +80,7 @@ Replace ~lab~ and ~/api/v1/health~ with your profile and encoded path, including
   (list status (length body) filtered-p))
 #+end_src
 
-The four return values are the HTTP status, a header alist, body octets and a boolean. A true flag means the broker removed headers or filtered the JSON body. Treat the result as partial. Broker failures signal ~clustergeist-broker:broker-error~. Read the code with ~clustergeist-broker:broker-error-code~.
+The four return values are the HTTP status, a header alist, body octets and a boolean. A true flag means the broker redacted a body or header value or removed a header. Treat the result as partial. Broker failures signal ~clustergeist-broker:broker-error~. Read the code with ~clustergeist-broker:broker-error-code~. For ~filter_failed~, the upstream outcome is unknown. Do not automatically retry.
 
 * Operating limits
 

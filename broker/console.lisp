@@ -75,6 +75,11 @@
       (unless (<= 1 size +definition-limit+) (fail "invalid-definition"))
       (parse-definition (sb-ext:octets-to-string bytes :end size :external-format :utf-8)))))
 
+(defun show-definition (tty definition)
+  (format tty "Definition: ~D bytes, SHA-256 ~A~%Response rules: ~A~%"
+          (length (utf8 (definition-text definition))) (definition-digest definition)
+          (encode-json (definition-response definition) :canonical t)))
+
 (defun show-target (tty metadata)
   (let* ((definition (parse-definition (getv metadata "definition")))
          (credential (definition-credential definition)))
@@ -85,19 +90,7 @@
     (loop for rule across (definition-inject definition) for parts in (definition-templates definition)
           do (format tty "Inject ~A (~A)~%" (getv rule "header")
                      (if (member :secret parts) "secret" "account only")))
-    (let ((filter (definition-filter definition))
-          (headers (definition-drop-headers definition)))
-      (format tty "Drop headers: ~A~%"
-              (if headers (encode-json (coerce headers 'vector)) "none"))
-      (format tty "Filter: ~A~%"
-              (if filter (format nil "~D redact path~:P; require JSON: ~A"
-                                 (length (getv filter "drop"))
-                                 (encode-json (getv filter "requireJson"))) "none"))
-      (when (getv filter "requireJsonPrefixes")
-        (format tty "  require JSON prefixes: ~A~%"
-                (encode-json (getv filter "requireJsonPrefixes"))))
-      (loop for path across (or (getv filter "drop") #())
-            do (format tty "  redact: ~A~%" (encode-json path))))
+    (show-definition tty definition)
     (finish-output tty)))
 
 (defun enroll-profile (name definition-path)
@@ -106,6 +99,7 @@
     (when (member name (profile-names) :test #'equal) (fail "duplicate-profile"))
     (control-call (obj "command" "status"))
     (with-open-stream (tty (open-operator-tty))
+      (show-definition tty definition)
       (let* ((origin (prompt-line tty "HTTPS origin: "))
              (account (prompt-line tty "Account: "))
              (ca (prompt-line tty "CA file (empty for system trust): "))
@@ -156,11 +150,13 @@
   (let ((names (profile-names)))
     (format t "~20A ~20A ~16A ~10A ~A~%" "PROFILE" "DEFINITION" "CREDENTIAL" "STATE" "REMAINING")
     (dolist (name names)
-      (let* ((definition (nth-value 1 (stored-metadata name)))
+      (let* ((definition (nth-value 1 (stored-metadata name :allow-obsolete t)))
              (active (find name profiles :key (lambda (p) (getv p "name")) :test #'equal))
              (time (getv active "seconds")))
-        (format t "~20A ~20A ~16A ~10A ~A~%" name (definition-label definition)
-                (definition-kind definition) (if active "unlocked" "locked")
+        (format t "~20A ~20A ~16A ~10A ~A~%" name
+                (if (eq definition :obsolete) "re-enrollment required" (definition-label definition))
+                (if (eq definition :obsolete) "-" (definition-kind definition))
+                (if active "unlocked" "locked")
                 (cond ((null active) "-") ((eq time :null) "indefinite")
                       ((typep time '(integer 0 *)) (format nil "~Ds" time))
                       (t (fail "invalid-status"))))))

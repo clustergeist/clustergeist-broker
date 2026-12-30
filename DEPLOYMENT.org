@@ -4,14 +4,14 @@
 
 1. Get the adapter, [[file:DEFINITIONS.md][definition]] and test cases for your API version from the client library's author. Review the field rules for every reachable token issuance and credential export path. Restrict operations at the server.
 2. Follow the [[file:README.org][operator guide]] to enroll a test account. Check the label, credential kind and locked state with ~sudo clustergeist-brokerctl status~. From the configured login, try a read through the adapter and expect ~locked~.
-3. Unlock briefly. Verify the upstream identity, an allowed read and an HTTP denial. Use synthetic data to check which fields survive on matching and unrelated paths, including error responses. Treat filtered results as partial.
+3. Unlock briefly. Verify the upstream identity, an allowed read and an HTTP denial. Use synthetic data to check private fields, issued tokens and known-value echoes across replies, including errors and plaintext. Treat filtered results as partial.
 4. Test token expiry and revocation. For password login, verify renewal after expiry or a 401 without replaying the operation. Lock the profile and confirm the next read fails with ~locked~.
 
 * Upgrade and rollback
 
 Keep a trusted copy of the previous release, matching clients, reviewed definition files and a root-only backup of ~/etc/clustergeist-broker/~. Include the enrollment metadata, encrypted records and custom CAs. Keep the passphrases separately. Review local systemd overrides and verify the authorized UID before each deployment.
 
-Version 1 definitions are rejected. Before upgrading, prepare version 2 definitions and review response coverage, exact field paths and headers against the API version. Replace older shape, predicate and path-scoped drop rules with the current [[file:DEFINITIONS.md][response policy]]. Explicitly list sensitive response headers in ~dropHeaders~. For password login, cover the login route and include the top-level ~tokenField~ selector. Keep a trusted copy of each credential or arrange for a replacement. Lock and remove version 1 profiles before upgrading, then enroll them again with reviewed version 2 definitions.
+Older definitions are rejected. Before upgrading, inventory profiles and prepare version 3 definitions from their client libraries. Translate old selectors deliberately: each now applies wherever that JSON shape occurs, not only on selected paths. Review issued tokens, private fields, headers and text formats against the API version. For password login, include the top-level ~tokenField~ selector in ~issuedTokens~. Ensure credentials and named secrets can be reprovisioned. Lock and remove old profiles with the old CLI before cutover, then re-enroll with the reviewed definitions and verify their digest and coverage.
 
 Build the selected release as an ordinary user, then run these commands from that checkout. Substitute your original client login for ~alice~.
 
@@ -46,7 +46,7 @@ Enter values at the non-echoing terminal prompt. To list or edit, decrypt the cu
 Upgrade the daemon before using the new record format or body-secret requests. An older daemon cannot unlock a versioned record. See the [[file:PROTOCOL.md#body-secrets][client protocol]] for JSON pointers and compatibility.
 * Replace a definition
 
-Compare the new definition with the enrolled policy, including covered paths, redacted field values and dropped headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
+Compare the new definition with the enrolled policy, including issued token selectors, redacted fields, text rules and headers. Updating a client or replacing its definition file does not update the enrolled copy. Keep a trusted copy of the credential or arrange for a replacement before removing the profile. To apply the change, lock and remove the profile, enroll it again with the reviewed definition and repeat the profile checks.
 
 * Removal
 

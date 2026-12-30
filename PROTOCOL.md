@@ -33,12 +33,6 @@ The HTTPS origin is fixed by the profile. The transport accepts:
 - A target of up to 8,192 printable ASCII characters beginning with a single slash. Encode spaces, `#` and backslashes.
 - Up to 128 ASCII headers totaling at most 64 KiB. The entire JSON metadata object must also fit in 64 KiB. Omit `Host`, framing headers, proxy credentials and `Range`. If sending `Accept-Encoding`, use `identity`.
 
-Profiles with `requireJsonPrefixes` impose a stricter grammar on every request
-path: only ASCII unreserved characters and `/`, without repeated slashes or
-`.` and `..` segments. One trailing slash is permitted. Percent escapes are
-not accepted in the path. The query is unchanged. Invalid paths are rejected
-before authentication or forwarding. See [response policy](DEFINITIONS.md#response-policy).
-
 Omit every header injected by the profile, including account-only headers. Reserved names also include `Authorization`, `Cookie`, `Cookie2`, `X-Auth-Token`, `X-Api-Key`, `X-Access-Tokens`, `X-*-User-Name` and `X-*-User-Token`. For collision checks, names are case-insensitive and underscores count as hyphens.
 
 ## Body secrets
@@ -62,11 +56,9 @@ An upstream HTTP response, including a denial, has an integer status, an ordered
 {"status":403,"headers":[["Content-Type","application/json"]],"filtered":false}
 ```
 
-Read the response body using B. Expect `filtered: true` if the broker withheld headers or redacted JSON values. A matched field retains its name and its value becomes the JSON string `"[REDACTED BY CLUSTERGEIST BROKER]"`, regardless of the original type. Bytes outside the replaced values are preserved. The marker can also appear in upstream data, so use `filtered` to detect broker filtering. When values are redacted, the broker removes `Content-Length`, `Digest`, `Content-Digest`, `Repr-Digest`, `Content-MD5`, `ETag` and `Last-Modified`. Treat a filtered response as incomplete. Do not use a partial document to replace the original.
+Read the response body using B. `filtered: true` means the broker redacted a body or header value or removed a header. The marker is `__REDACTED_BY_CLUSTERGEIST_BROKER__`. Bytes outside edits are preserved. A selected JSON number or boolean becomes a string, so report typed decoding failures explicitly. The marker can also appear in upstream data. Surface the flag before decoding, treat filtered results as partial, and do not write a masked document back wholesale. When the body changes, the broker removes `Content-Length`, `Digest`, `Content-Digest`, `Repr-Digest`, `Content-MD5`, `ETag` and `Last-Modified`.
 
-The enrolled field rules apply at every HTTP status. A path match alone does not set `filtered`. A false flag makes no guarantee that the data is safe. The broker compares fields only with configured names and structure, not with credential values.
-
-On paths covered by `requireJson` or `requireJsonPrefixes`, nonempty bodies must parse as JSON with unique object keys. Prefixes cover their path and descendants on segment boundaries, including error responses. Uncovered bodies pass through without field filtering. Empty bodies need no parsing. See [response policy](DEFINITIONS.md#response-policy) for coverage and header filtering.
+Rules and known-value matching apply to every reply, including error statuses and empty bodies with headers. A false flag does not guarantee secrecy. See [response policy](DEFINITIONS.md#response-policy) for supported formats and limitations.
 
 ## Failures
 
@@ -81,7 +73,7 @@ Treat unknown error codes as failures. A transport failure, timeout or missing r
 - `locked`: no current session, expired, or invalidated during the call. A write may already have reached the server.
 - `busy`: the broker has no free worker or the origin is at capacity. Queue saturation may instead close the connection.
 - `auth_failed`, `unavailable`: authentication rejected or temporarily unavailable. An API response with status 401 or 403 is a distinct HTTP result.
-- `filter_failed`: failed inspection, including malformed JSON or duplicate keys. The upstream body is not returned.
+- `filter_failed`: inspection was incomplete or an edit was unsafe. No upstream status, headers or body are returned. The upstream outcome is unknown. Do not retry automatically, even for GET. Check state independently before retrying a write.
 - `invalid-request`, `invalid-origin`, `invalid-headers`, `conflicting-header`: check request fields and profile settings.
 - `transport-error`, `upstream-timeout`: upstream connection or transfer failed. The HTTPS transport allows 5 seconds to connect and 30 seconds total per exchange.
 - `invalid-response`, `unsupported-response`, `response-too-large`: response could not be returned. Partial responses (206), non-identity content encodings and trailers are unsupported.

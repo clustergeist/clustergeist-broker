@@ -1,31 +1,28 @@
-# Profile definitions, version 2
+# Profile definitions, version 3
 
 As a client author, supply a UTF-8 JSON file alongside your adapter. As an
 operator, review the login destination, injection headers, credential issuance
 paths and body rules before [enrollment](DEPLOYMENT.org). The definition is
 public configuration. Supply the actual account and credential at the prompt.
 
-For example, send an opaque token in a header and redact values at two exact
-JSON field paths in covered responses:
+For example, send an opaque token in a header and redact values at two JSON
+field paths in every response:
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "label": "example",
   "credential": {"kind": "static", "expiry": "none"},
   "inject": [{"header": "Authorization", "value": "Bearer {secret}"}],
   "response": {
     "dropHeaders": ["Set-Cookie"],
-    "filter": {
-      "requireJson": true,
-      "drop": [["private_key"], ["result", "token"]]
-    }
+    "redactJson": [["private_key"], ["result", "token"]]
   }
 }
 ```
 
-Supply `version: 2`, `label` (1–64 printable ASCII characters), `credential` and
-`inject`. Version 1 definitions are rejected. For static credentials, `response` is optional. Use unique keys and
+Supply `version: 3`, `label` (1–64 printable ASCII characters), `credential` and
+`inject`. Older definitions are rejected and must be re-enrolled. For static credentials, `response` is optional. Use unique keys and
 only the fields described here. Both the file and its compact, sorted
 representation must fit in 16 KiB.
 Enrollment binds that representation and its SHA-256 digest to the encrypted
@@ -46,10 +43,9 @@ For password login, replace the credential object with one like this:
 }
 ```
 
-For password login, cover the login path with `requireJson` or
-`requireJsonPrefixes` and include the exact top-level selector `["access"]` in
-`response.filter.drop`. The broker's own login is private. A client request to
-that route gets the filtered reply.
+For password login, include the exact top-level selector `["access"]` in
+`response.issuedTokens`. The broker's own login is private. A client request to
+that route receives a filtered reply.
 
 Use an origin-relative request target (up to 8192 characters) and top-level
 JSON field names (1–128 printable ASCII characters). Use distinct username
@@ -79,76 +75,75 @@ contain sensitive data. The broker does not infer sensitive headers from their
 names. Use at most 128 HTTP token names of up to 128 characters each. Omit
 `dropHeaders` to leave response headers unchanged.
 
-Use `response.filter` for JSON field filtering. `requireJson` chooses which
-request paths require JSON for nonempty responses:
+Response rules apply to every final reply, independent of request path or HTTP
+status. Omitted lists default to empty. For example:
 
-- `true` covers every path.
-- `false` covers no paths and requires an empty `drop` list.
-- An array of exact paths covers those paths.
+```json
+{
+  "redactJson": [["nodes", null, "password"]],
+  "issuedTokens": [["token"], ["session", "access_token"]],
+  "redactHeaders": ["X-Issued-Key"],
+  "dropHeaders": ["Set-Cookie"],
+  "editPlainText": true,
+  "redactLines": [
+    {"prefix": "BOOT_PASSWORD="},
+    {"in": ["jobs", null, "script"], "prefix": "export JOB_TOKEN="}
+  ]
+}
+```
 
-The path array contains 1–128 origin-relative paths without queries, each at
-most 512 characters. Omit `response` or `filter` when no field filtering is
-needed. Both `requireJson` and `drop` are required when `filter` is present.
+`redactJson`, `issuedTokens` and `redactLines.in` use the same selectors from
+the JSON root. A string matches a case-sensitive decoded object name, a
+nonnegative integer matches a zero-based array index, and `null` matches one
+object member or array element, including at the last step. `[]` selects a
+root scalar. Missing paths are ignored. Lists contain at most 128 entries,
+selectors at most 32 steps, and names and line prefixes at most 128 UTF-8 bytes.
+The entire supplied and canonical definition must each fit in 16 KiB.
 
-Optionally add `requireJsonPrefixes` alongside an exact-path array. It contains
-1–128 literal absolute paths, each at most 512 characters, without queries.
-The root `/` and duplicate normalized prefixes are rejected. A prefix covers
-itself and descendants at segment boundaries: `/api/secrets` covers
-`/api/secrets/node` but not `/api/secrets-extra`. Coverage is the union of exact
-paths and prefixes, with the same `drop` rules for both.
+`redactJson` replaces selected strings, numbers and booleans with the marker
+`__REDACTED_BY_CLUSTERGEIST_BROKER__`. It preserves JSON null and masks the
+non-null scalar leaves of selected containers, preserving their structure.
+Select a leaf to retain its public siblings. `issuedTokens` applies the same
+masking and also compares selected nonempty strings with other values throughout
+that reply. Use it for newly issued credentials, including the password-login
+token. A `redactJson` selection alone does not add values to comparison.
 
-With prefixes, configured exact paths, prefixes and the path component of a
-password-login target must contain only ASCII unreserved characters and `/`.
-Percent escapes, repeated slashes, backslashes, semicolons and `.` or `..`
-segments are rejected. One trailing slash is permitted and ignored for matching.
-Matching ignores case and the request query. The broker applies this strict
-path grammar to every client request under the profile before authentication
-or forwarding. It forwards the original query and target unchanged. Login
-targets retain their existing query rules.
+`redactHeaders` replaces each matching header value with the marker.
+`dropHeaders` removes each matching occurrence instead. Header names match
+case-insensitively. Conflicting rules and marker substitution into transport
+metadata are rejected.
 
-Without prefixes, exact-path matching retains its existing behavior: it ignores
-the query, decodes percent escapes once, ignores case and trims trailing slashes.
+`redactLines` identifies literal, case-sensitive line prefixes at column zero.
+Without `in`, matching lines in valid non-JSON UTF-8 text are editable even if
+mislabeled. Invalid UTF-8 is opaque: the broker inspects it for known values, but
+cannot use line rules to cover unknown values. With `in`, only selected decoded
+JSON strings are scanned. Append
+`null` to select elements of an array of scripts. The nonempty remainder up to
+LF, CRLF or end of input is masked; prefix and terminator are retained. A lone
+CR is data. Prefixes must be nonempty and single-line. For variable syntax,
+select the entire script with `redactJson` instead.
 
-Scoped coverage does not account for upstream aliases, proxy rewrites or
-routing based on query, method or headers. Inventory client targets and all
-reachable routes, including login aliases and plugin and error responses, and
-verify normalization and routing throughout the proxy and upstream chain.
-The strict grammar rejects otherwise valid encoded names and unusual targets.
-Uncovered routes bypass field filtering, so this policy does not establish
-complete secret isolation. Use `requireJson: true` where all responses can be
-required to be JSON.
+`editPlainText` defaults to `false`. Set it to `true` only when `text/plain`
+responses are unframed text safe for inline edits, not checksummed or
+length-prefixed records. Otherwise known-value matches outside explicitly
+editable line fields cause `filter_failed`.
 
-The policy applies at every HTTP status, including errors. On covered paths,
-nonempty bodies must parse as JSON with unique object keys. Empty bodies pass
-without parsing. On an inspection failure the broker returns `filter_failed`
-without the upstream body. Bodies on uncovered paths pass without field
-filtering, even if they contain JSON. Choose coverage for every route that may
-return secrets, including alternate routes and error responses.
+The broker also compares response values with the unlocked profile credential,
+all named body secrets, the token used for the call, and strings selected by
+`issuedTokens` in the current reply. It detects literal and one level of URL
+percent encoding, including form-style spaces. JSON keys, header names and
+transport metadata are not searched as values. Other encodings, nested formats,
+unknown values outside selected fields, and upstream logs need separate
+coverage. The comparison can reveal whether a guessed value matched: use
+high-entropy credentials and restrict access to unlocked profiles.
 
-For a covered nonempty body, `Content-Type` may be absent or appear once with
-a `type/subtype` made of HTTP tokens and no parameters, or with only `charset=utf-8`
-(quoted or unquoted, case-insensitive). Malformed or duplicate headers and
-other or additional parameters cause `filter_failed`. Empty bodies skip this
-check.
+The broker inspects empty replies and headers too, and applies rules to errors
+and redirects. Valid JSON is inspected regardless of media type, including
+repeated keys. With JSON selectors, malformed or incomplete JSON candidates fail
+closed. A failed or unsafe inspection returns `filter_failed` without the
+upstream response. The upstream operation may already have happened. Check
+state before retrying a write. See [protocol](PROTOCOL.md#failures).
 
-`drop` is an array of up to 128 paths, each with 1–32 components. Each path
-contains exact, case-sensitive JSON object keys from the root to the field whose
-value is redacted. String components may contain up to 128 UTF-8 bytes. A `null`
-component visits each value of one object or array; it cannot be final. Missing
-paths and mismatched container types are ignored.
-
-Each matched field is retained with its entire value replaced by the JSON string
-`"[REDACTED BY CLUSTERGEIST BROKER]"`, regardless of its original type. The
-marker could also occur in upstream data, so use the `filtered` flag to detect
-broker filtering. All body bytes outside replaced values are preserved.
-
-For example, `["config", "bmcsetup", null, "password"]` redacts the `password`
-value in each record under `config.bmcsetup`, and `["token"]` redacts a top-level
-`token` value. These illustrate Luna 2 fields, not a complete Luna secret inventory.
-For example, Luna's TPM endpoint also returns a token, and debug errors can
-include a password in a `message` field. Review all reachable endpoints and
-response formats before using a policy.
-
-The broker does not compare response values with credentials. A true `filtered`
-flag means a configured header was removed or a field value was redacted. Treat
-the reply as partial. A false flag does not guarantee that it contains no secrets.
+A true `filtered` flag means a body or header was changed or a header removed.
+Treat the reply as partial. A false flag does not guarantee that it contains no
+secrets. Do not write a masked document back wholesale.

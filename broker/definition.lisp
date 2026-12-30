@@ -1,7 +1,7 @@
 (in-package #:clustergeist-broker)
 
 (defconstant +definition-limit+ 16384)
-(defstruct definition text label credential kind inject header-keys templates filter drop-headers)
+(defstruct definition text label credential kind inject header-keys templates response)
 
 (defun definition-digest (definition)
   (with-input-from-string (input (definition-text definition)) (sha256-input input)))
@@ -68,59 +68,86 @@
     (require-definition (some (lambda (parts) (member :secret parts)) templates))
     (values (nreverse keys) (nreverse templates))))
 
-(defun json-required-p (filter target)
-  (let* ((required (getv filter "requireJson"))
-         (path (string-right-trim "/" (inspection-path target))))
-    (or (eq required t)
-        (and (filter-array-p required)
-             (some (lambda (candidate)
-                     (equal path (string-right-trim "/" (inspection-path candidate))))
-                   required))
-        (some (lambda (prefix)
-                (let ((normalized (string-downcase (string-right-trim "/" prefix))))
-                  (and (<= (length normalized) (length path))
-                       (string= normalized path :end2 (length normalized))
-                       (or (= (length normalized) (length path))
-                           (char= #\/ (char path (length normalized)))))))
-              (getv filter "requireJsonPrefixes")))))
+(defun validate-selector (selector)
+  "Validate the decoded vector, retained as the executable selector.
+No selector parsing or validation is needed when processing replies."
+  (definition-array selector 0 32)
+  (loop for step across selector do
+    (require-definition
+     (or (eq step :null)
+         (and (integerp step) (<= 0 step))
+         (and (stringp step) (<= (length (utf8 step)) 128))))))
 
-(defun validate-login-filter (credential filter)
-  (require-definition
-   (and filter (json-required-p filter (getv credential "path"))
-        (some (lambda (path)
-                (and (= (length path) 1)
-                     (equal (aref path 0) (getv credential "tokenField"))))
-              (getv filter "drop")))))
+(defun validate-selector-list (selectors)
+  (definition-array selectors 0 128)
+  (loop for selector across selectors do (validate-selector selector)))
 
-(defun validate-drop-headers (headers)
+(defun validate-response-headers (headers)
   (definition-array headers 0 128)
   (loop for name across headers do
-    (require-definition (and (http-token-p name) (<= (length name) 128))))
-  (map 'list #'string-downcase headers))
+    (require-definition (and (http-token-p name) (<= (length (utf8 name)) 128)))))
+
+(defun validate-response (response credential kind)
+  (definition-fields response "redactJson" "issuedTokens" "redactHeaders"
+                     "dropHeaders" "editPlainText" "redactLines")
+  (dolist (key '("redactJson" "issuedTokens"))
+    (multiple-value-bind (value present) (gethash key response)
+      (when present (validate-selector-list value))))
+  (dolist (key '("redactHeaders" "dropHeaders"))
+    (multiple-value-bind (value present) (gethash key response)
+      (when present (validate-response-headers value))))
+  (let ((redact (getv response "redactHeaders"))
+        (drop (getv response "dropHeaders")))
+    (when redact
+      (loop for name across redact do
+        (require-definition
+         (and (not (member name *framing-fields* :test #'string-equal))
+              (not (member name '("content-type" "content-encoding" "content-range"
+                                  "etag" "last-modified" "digest" "content-digest"
+                                  "repr-digest" "content-md5")
+                           :test #'string-equal))
+              (not (and drop (find name drop :test #'string-equal))))))))
+  (multiple-value-bind (value present) (gethash "editPlainText" response)
+    (when present (require-definition (member value '(t :false)))))
+  (multiple-value-bind (lines present) (gethash "redactLines" response)
+    (when present
+      (definition-array lines 0 128)
+      (loop for line across lines do
+        (definition-fields line "in" "prefix")
+        (let ((prefix (getv line "prefix")))
+          (require-definition
+           (and (stringp prefix) (<= 1 (length (utf8 prefix)) 128)
+                (notany (lambda (c) (find c '(#\Return #\Newline))) prefix))))
+        (multiple-value-bind (selector found) (gethash "in" line)
+          (when found (validate-selector selector))))))
+  (when (equal kind "password-login")
+    (let ((issued (getv response "issuedTokens"))
+          (token-field (getv credential "tokenField")))
+      (require-definition
+       (and issued
+            (some (lambda (path)
+                    (and (= (length path) 1) (equal (aref path 0) token-field)))
+                  issued))))))
 
 (defun parse-definition (text)
   (unless (stringp text) (fail "invalid-definition"))
-  (when (> (length (utf8 text)) +definition-limit+) (fail "definition-too-large"))
+  (let ((size (handler-case (length (utf8 text))
+                (error () (fail "invalid-definition")))))
+    (when (> size +definition-limit+) (fail "definition-too-large")))
   (let* ((data (handler-case (decode-json text :reject-duplicates t)
                  (error () (fail "invalid-definition"))))
          (label (getv data "label")) (credential (getv data "credential"))
-         (inject (getv data "inject")) (response (or (getv data "response") (obj)))
-         (filter (getv response "filter"))
-         (drop-headers (or (getv response "dropHeaders") #())))
+         (inject (getv data "inject")))
     (definition-fields data "version" "label" "credential" "inject" "response")
-    (require-definition (and (eql 2 (getv data "version")) (definition-string-p label 64)))
-    (definition-fields response "filter" "dropHeaders")
-    (when filter (validate-filter filter))
-    (setf drop-headers (validate-drop-headers drop-headers))
-    (let ((canonical (encode-json data :canonical t))
-          (kind (handler-case (validate-credential credential)
-                  (broker-error () (fail "invalid-definition")))))
-      (when (equal kind "password-login")
-        (when (getv filter "requireJsonPrefixes")
-          (require-definition (strict-path-p (getv credential "path"))))
-        (validate-login-filter credential filter))
-      (when (> (length (utf8 canonical)) +definition-limit+) (fail "definition-too-large"))
-      (multiple-value-bind (keys templates) (compile-injections inject)
-        (make-definition :text canonical :label label :credential credential :kind kind
-                           :inject inject :header-keys keys :templates templates :filter filter
-                           :drop-headers drop-headers)))))
+    (require-definition (and (eql 3 (getv data "version")) (definition-string-p label 64)))
+    (let* ((response (multiple-value-bind (value present) (gethash "response" data)
+                       (if present value (obj))))
+           (kind (handler-case (validate-credential credential)
+                   (broker-error () (fail "invalid-definition")))))
+      (validate-response response credential kind)
+      (let ((canonical (encode-json data :canonical t)))
+        (when (> (length (utf8 canonical)) +definition-limit+) (fail "definition-too-large"))
+        (multiple-value-bind (keys templates) (compile-injections inject)
+          (make-definition :text canonical :label label :credential credential :kind kind
+                           :inject inject :header-keys keys :templates templates
+                           :response response))))))
